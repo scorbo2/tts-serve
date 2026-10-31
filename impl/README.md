@@ -187,7 +187,9 @@ server's own `GET /capabilities`.
   (default 0.3 s) adds constant time to the engine's output-length estimate,
   which is sized from the reference's average speaking rate and leaves
   one- or two-word sentences too short — they end mid-word; `0` is the
-  engine's own estimate.
+  engine's own estimate. `calm_exclamations` (default off) sends `!` to the
+  engine as `.` (`?!` as `?`): the model reads a sentence ending in `!` much
+  higher and louder, close to shouting.
 
 - **[VoxCPM](server_voxcpm.md)** — 48 kHz.
   Three modes: voice design, controllable cloning, ultimate cloning. Unlike most
