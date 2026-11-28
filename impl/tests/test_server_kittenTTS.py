@@ -49,6 +49,14 @@ def test_capabilities_matches_snapshot(client):
     assert doc == snapshot
 
 
+def test_capabilities_referenceAudioWindow_isAdvertisedAtBothEnds(client):
+    # The advertised window must be the window the server enforces (issue #81:
+    # the prose promised 5--30 s while the capabilities doc said max: null).
+    reference = client.get("/capabilities").json()["reference_audio"]
+    assert reference["min_duration_s"] == srv.MIN_PROMPT_DURATION_S == 5.0
+    assert reference["max_duration_s"] == srv.MAX_PROMPT_DURATION_S == 30.0
+
+
 def test_capabilities_core_fields_and_optionality(client):
     doc = client.get("/capabilities").json()
     assert doc["engine"] == "kittentts"
@@ -280,6 +288,39 @@ def test_synthesize_too_short_audio_rejected(client, fake_runtime):
     response = _post(client, payload)
     assert response.status_code == 400
     assert "5" in response.json()["detail"]
+
+
+def test_synthesize_tooLongAudio_rejectedWith400(client, fake_runtime):
+    # Issue #81: the 5--30 s window was advertised but only the floor was
+    # checked, so a 10-minute upload sailed through to the engine.
+    payload = _valid_payload()
+    payload["audio_base64"] = b64(make_wav_bytes(31.0, sr=8000))
+    response = _post(client, payload)
+    assert response.status_code == 400
+    assert "30" in response.json()["detail"]
+
+
+def test_synthesize_audioExactlyAtMaxDuration_passesWindowCheck(client, fake_runtime):
+    # The ceiling is inclusive, like the engine's own (2.0, 30.0) window: a
+    # 30.0 s clip must clear the pre-flight and reach the stub model (which
+    # raises -> 500).  Getting a 400 here means the comparison is off by one.
+    payload = _valid_payload()
+    payload["audio_base64"] = b64(make_wav_bytes(30.0, sr=8000))
+    response = _post(client, payload)
+    assert response.status_code == 500
+    assert "not available in tests" in response.json()["detail"]
+
+
+def test_synthesize_tooLongAudio_isNotStagedToDisk(client, fake_runtime, tmp_path, monkeypatch):
+    # The staging directory is content-hashed and never evicted, so every
+    # rejected clip that reaches it is permanent disk the client owns.  The
+    # window check must run *before* stage_audio, not after.
+    monkeypatch.setattr(srv, "_TEMP_AUDIO_DIR", tmp_path)
+    payload = _valid_payload()
+    payload["audio_base64"] = b64(make_wav_bytes(45.0, sr=8000))
+    response = _post(client, payload)
+    assert response.status_code == 400
+    assert list(tmp_path.iterdir()) == [], "rejected clip was written to the staging dir"
 
 
 def test_synthesize_default_voice_no_audio_reaches_model(client, fake_runtime):

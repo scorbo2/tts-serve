@@ -27,7 +27,10 @@ Quick stats:
   - two ways to pick a **voice**: `voice` names one of the model's **115
     built-in voices** (default `Bruno`; several are non-English, named after
     the language — `German`, `Arabic`, ...), or `audio_base64` zero-shot
-    clones a reference clip (5–30 s of one speaker). `voice` and
+    clones a reference clip (5–30 s of one speaker — **both ends are
+    enforced**: a clip outside the window is a `400` and nothing is truncated
+    for you, because the vocoder only ever conditions on the first 10 s while
+    the in-context prompt pays 25 tokens per second of clip). `voice` and
     `audio_base64` **together are a 422** — the engine treats them as
     mutually exclusive, so the server rejects the combination instead of
     silently picking one. Neither one means the checkpoint's default voice.
@@ -60,7 +63,10 @@ Quick stats:
     are **kept** — the engine caches the encoded clip and speaker embedding
     per path, so per-request deletion would throw the cache away (and race
     a queued request for the same clip). Wipe the staging directory
-    (under `/tmp/kittentts_rest_api/`) to reclaim space.
+    (under `/tmp/kittentts_rest_api/`) to reclaim space. The 5–30 s window
+    bounds how big any *one* staged clip can be, and it is checked before the
+    clip is written; it does not bound *how many* clips accumulate, so the
+    directory still needs the occasional wipe on a public bind.
   - synthesis is serialized with a lock: the model mutates a shared
     pending-speaker-embedding between `generate()` calls.
   - not watermarked (`watermarked: false` in capabilities).
