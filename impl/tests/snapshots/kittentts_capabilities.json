@@ -15,8 +15,8 @@
       "flac"
     ],
     "min_duration_s": 5.0,
-    "max_duration_s": null,
-    "note": "Optional: omit for a built-in `voice` (or the checkpoint's default voice).  For cloning, 5--30 s of a single speaker works well.  The vocoder conditions on the first 10 s of the clip and loops shorter clips internally; the speaker embedding and the in-context prompt see the whole clip.  Omitting `reference_text` makes the engine load Whisper and transcribe the clip in English mode -- supply it for non-English references."
+    "max_duration_s": 30.0,
+    "note": "Optional: omit for a built-in `voice` (or the checkpoint's default voice).  For cloning, 5--30 s of a single speaker works well, and both ends of that range are enforced -- outside it the request is a 400 before anything is staged to disk.  The vocoder conditions on the first 10 s of the clip and loops shorter clips internally, so a longer clip buys no extra fidelity while still costing prompt tokens and time.  Omitting `reference_text` makes the engine load Whisper and transcribe the clip in English mode -- supply it for non-English references."
   },
   "languages": null,
   "parameters": [
@@ -44,7 +44,7 @@
       "type": "string",
       "required": false,
       "default": null,
-      "description": "Reference voice sample (5--30 s of a single speaker) as a base64 string, to clone that speaker instead of a built-in voice.  Any container soundfile can decode (WAV, MP3, OGG, FLAC, ...).  Mutually exclusive with `voice`; omit both to use the checkpoint's default voice.",
+      "description": "Reference voice sample (5--30 s of a single speaker; clips outside that window are a 400, nothing is truncated) as a base64 string, to clone that speaker instead of a built-in voice.  Any container soundfile can decode (WAV, MP3, OGG, FLAC, ...).  Mutually exclusive with `voice`; omit both to use the checkpoint's default voice.",
       "min": null,
       "max": null,
       "step": null,

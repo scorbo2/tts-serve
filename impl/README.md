@@ -268,8 +268,10 @@ code, does not forward it, and advertises `languages: null`.
   optional in capabilities. `reference_text` is optional — omitting it
   triggers an on-the-fly Whisper transcription that runs in English mode
   (send the transcript for non-English clips); a transcript without a clip
-  is a `422`. Clips are staged content-hashed and **kept** (the engine
-  caches the encoded clip and embedding per path). Expression control
+  is a `422`. The advertised 5–30 s clip window is enforced at **both** ends
+  (`400` outside it, checked before staging; nothing is truncated). Clips are
+  staged content-hashed and **kept** (the engine caches the encoded clip and
+  embedding per path). Expression control
   lives inside `text` (`[emotion]` / `<event>` / `(((emphasis)))`, engine:
   early beta) plus `preset` (`stable`/`expressive`) and raw sampler knobs.
   No `language` forwarding (the voice carries the language). `seed` is

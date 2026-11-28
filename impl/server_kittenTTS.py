@@ -6,8 +6,9 @@ voice cloning and expression control.  The server exposes its two speaker
 sources through one endpoint: the model's built-in voices (115 of them,
 selected by the `voice` field) and zero-shot cloning from a reference clip
 (`audio_base64`, 5--30 s of a single speaker).  Omitting both uses the
-checkpoint's own default voice (Bruno for KittenML/kitten-tts-2).  The
-server returns base64-encoded 24 kHz WAV.
+checkpoint's own default voice (Bruno for KittenML/kitten-tts-2).  Both ends
+of the advertised clip window are enforced (a 400 outside it, before the clip
+is staged to disk).  The server returns base64-encoded 24 kHz WAV.
 
 Expression control travels inside `text`: a leading `[emotion]` tag, inline
 `<event>` tags and `(((emphasis)))` spans reach the model as markup
@@ -200,14 +201,35 @@ SAMPLE_RATE = 24000
 SEED_MIN = 1
 SEED_MAX = 1000
 
-# Engine docs: clone from 5--30 s of a single speaker.  Below 6 s the s3gen
-# conditioning *tiles* the clip (repeats the speech rather than padding
-# silence), and below 5 s the clone quality drops off the documented range;
-# reject the documented floor with a clear 400 instead of tiling garbage.
+# Engine docs (README: "Clone any speaker from 5-30 seconds of audio"): clone
+# from 5--30 s of a single speaker.  Below 6 s the s3gen conditioning *tiles*
+# the clip (repeats the speech rather than padding silence), and below 5 s the
+# clone quality drops off the documented range; reject the documented floor
+# with a clear 400 instead of tiling garbage.
 MIN_PROMPT_DURATION_S = 5.0
 
-# Sanity valve for the request payload (~5 min of 24 kHz audio).  Not a model
-# limitation -- conditioning uses far less.
+# The ceiling of that same documented range, and it is enforced for three
+# reasons, none of them decorative:
+#   * The engine's own HTTP server already refuses it
+#     (kittenml/kittentts2/docker/server.py: REFERENCE_SECONDS = (2.0, 30.0)),
+#     so a tts-serve client that gets past us hits the wall one layer deeper
+#     with a worse error.
+#   * Extra clip buys no extra fidelity.  The vocoder conditions on the first
+#     DECODER_COND_SECONDS (10 s; 4 s for the student_w4 flow) and throws the
+#     rest away (vocoder.py::reference_conditioning).
+#   * Extra clip still costs.  The in-context prompt sees the *whole* clip at
+#     25 codec tokens per second (model.py: TOKENS_PER_SECOND) and the default
+#     repetition penalty scans the entire prompt -- the engine's own comment on
+#     that knob says a long reference clip suppresses valid target audio.  So a
+#     10-minute upload is slower, hungrier, and worse, never better.
+# Both halves of the range were already advertised in prose and in the
+# capabilities note while only the floor was checked (issue #81).
+MAX_PROMPT_DURATION_S = 30.0
+
+# Sanity valve for the request payload (a bit over 5 min of 24 kHz mono WAV).
+# Not a model limitation, and deliberately *not* the clip window: a compressed
+# upload can hide far more seconds inside these bytes than MAX_PROMPT_DURATION_S
+# allows, which is exactly why the duration check below is the real gate.
 MAX_AUDIO_B64_LEN = 10_000_000
 
 # ---------------------------------------------------------------------------
@@ -238,7 +260,8 @@ class SynthesisRequest(BaseModel):
         min_length=1,
         max_length=MAX_AUDIO_B64_LEN,
         description=(
-            "Reference voice sample (5--30 s of a single speaker) as a "
+            "Reference voice sample (5--30 s of a single speaker; clips "
+            "outside that window are a 400, nothing is truncated) as a "
             "base64 string, to clone that speaker instead of a built-in "
             "voice.  Any container soundfile can decode (WAV, MP3, OGG, "
             "FLAC, ...).  Mutually exclusive with `voice`; omit both to use "
@@ -422,14 +445,17 @@ CAPABILITIES = build_capabilities(
         "required": False,
         "formats": ["wav", "mp3", "ogg", "flac"],
         "min_duration_s": MIN_PROMPT_DURATION_S,
+        "max_duration_s": MAX_PROMPT_DURATION_S,
         "note": (
             "Optional: omit for a built-in `voice` (or the checkpoint's "
             "default voice).  For cloning, 5--30 s of a single speaker works "
-            "well.  The vocoder conditions on the first 10 s of the clip and "
-            "loops shorter clips internally; the speaker embedding and the "
-            "in-context prompt see the whole clip.  Omitting `reference_text` "
-            "makes the engine load Whisper and transcribe the clip in "
-            "English mode -- supply it for non-English references."
+            "well, and both ends of that range are enforced -- outside it the "
+            "request is a 400 before anything is staged to disk.  The vocoder "
+            "conditions on the first 10 s of the clip and loops shorter clips "
+            "internally, so a longer clip buys no extra fidelity while still "
+            "costing prompt tokens and time.  Omitting `reference_text` makes "
+            "the engine load Whisper and transcribe the clip in English mode "
+            "-- supply it for non-English references."
         ),
     },
     languages=None,  # no fixed list; two-letter codes (docs/02), not forwarded
@@ -764,7 +790,11 @@ def seed_everything(seed: int) -> None:
 
 
 def _check_reference_audio(raw_bytes: bytes) -> None:
-    """Header-only decode to reject undecodable or too-short reference clips."""
+    """Header-only decode to reject undecodable or out-of-window reference clips.
+
+    Runs *before* staging, so a rejected clip never reaches the on-disk
+    content-hashed cache (which is kept indefinitely and has no eviction).
+    """
     try:
         info = sf.info(io.BytesIO(raw_bytes))
     except Exception as exc:
@@ -778,6 +808,16 @@ def _check_reference_audio(raw_bytes: bytes) -> None:
             detail=(
                 f"Reference audio is {duration:.2f} s long; at least "
                 f"{MIN_PROMPT_DURATION_S:.0f} s is required for usable voice cloning."
+            ),
+        )
+    if duration > MAX_PROMPT_DURATION_S:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"Reference audio is {duration:.2f} s long; at most "
+                f"{MAX_PROMPT_DURATION_S:.0f} s is accepted.  The vocoder "
+                "conditions on the first 10 s of the clip, so the extra audio "
+                "buys no fidelity while still costing prompt tokens and time."
             ),
         )
 

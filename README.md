@@ -211,6 +211,9 @@ supplementing it with a newer/supplemental one. This avoids code/spec drift over
   - Added support for KittenTTS 2: 1-bit 1.7B speech LM with 115 built-in
     voices and zero-shot cloning; 24 kHz; also runnable from a local engine
     checkout via `envs/kittentts/` (#60)
+  - Fix: KittenTTS advertised a 5-30 s reference-clip window but only
+    enforced the floor; an over-long clip is now a 400 (before it is staged
+    to disk) and `/capabilities` reports `max_duration_s`. (#81)
   - Cleanup: device selection follows shared contract across every server (#73)
   - Fix: 422 no longer echoes huge payload back to client. (#78)
   - Added support for Pocket TTS: CPU-only, 24 kHz, zero-shot cloning or one
