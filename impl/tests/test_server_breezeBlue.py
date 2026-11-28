@@ -205,13 +205,33 @@ def test_synthesize_cfgScaleNonDefault_withoutInstruction_rejected(client):
 def test_model_cfg_scale_non_finite_rejected():
     # +inf passes the gt=0.0 bound, so the explicit finiteness check must
     # catch it (the engine's own CLI rejects any non-finite scale).  NaN is
-    # caught by the bound itself.  Tested at the model level: over HTTP the
-    # 422 would echo the offending input, and FastAPI cannot JSON-encode a
-    # non-finite value (and a strict-JSON client could not send one).
+    # caught by the bound itself.
     with pytest.raises(ValidationError):
         srv.SynthesisRequest(**_valid_payload(), cfg_scale=float("inf"))
     with pytest.raises(ValidationError):
         srv.SynthesisRequest(**_valid_payload(), cfg_scale=float("nan"))
+
+
+def test_synthesize_cfgScaleInfinity_answers422NotA500(client):
+    # The other half of the same guard, over HTTP -- and a bug the shared 422
+    # redactor (issue #78) fixed on the way: Pydantic puts the offending value
+    # in the error input, Starlette serializes with allow_nan=False, and until
+    # the redactor spelled non-finite inputs out, this request answered with a
+    # 500 blaming the client's own number.  (Python's json encoder will happily
+    # emit the literal Infinity; a strict-JSON client could not send it at all.)
+    raw = (
+        '{"text": "Hello there", "audio_base64": "AAAA", '
+        '"reference_text": "A short, exact transcript of the reference clip.", '
+        '"cfg_scale": Infinity}'
+    ).encode()
+
+    response = client.post("/synthesize", content=raw, headers={"Content-Type": "application/json"})
+
+    assert response.status_code == 422
+    entry = response.json()["detail"][0]
+    assert entry["loc"] == ["body", "cfg_scale"]
+    assert entry["msg"] == "Value error, cfg_scale must be a finite number"
+    assert entry["input"] == "inf"
 
 
 def test_synthesize_seed_below_min_rejected(client):

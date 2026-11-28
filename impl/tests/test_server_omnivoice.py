@@ -126,6 +126,43 @@ def test_synthesize_empty_audio_rejected(client):
     assert _post(client, payload).status_code == 422
 
 
+def test_synthesize_oversized_audio_422reportsSizeNotContents(client):
+    # Issue #78: a clip rejected by the field's own MAX_AUDIO_B64_LEN came back
+    # at the client in the error's ``input`` -- a ~10 MB answer to a ~10 MB
+    # request, and a copy of someone's voice in every proxy log in between.
+    payload = _valid_payload()
+    oversized = "A" * (srv.MAX_AUDIO_B64_LEN + 1)
+    payload["audio_base64"] = oversized
+
+    response = _post(client, payload)
+
+    assert response.status_code == 422
+    entry = response.json()["detail"][0]
+    assert entry["loc"] == ["body", "audio_base64"]
+    assert entry["msg"] == f"String should have at most {srv.MAX_AUDIO_B64_LEN} characters"
+    assert entry["input"] == f"<{len(oversized)} chars omitted>"
+    assert oversized not in response.text
+    assert len(response.content) < 500
+
+
+def test_synthesize_missingField_nextToFullSizeClip_422doesNotEchoClip(client):
+    # The body-dict shape: Pydantic puts the *whole request* in a 'missing'
+    # error's input, so a clip riding along with an omitted field is echoed by
+    # the audio field's *absence* of an error -- the case a field-name-only
+    # redactor misses, and the one that measured 9,066,706 in / 9,066,923 out.
+    clip = b64(make_wav_bytes(30.0))
+
+    response = _post(client, {"audio_base64": clip})
+
+    assert response.status_code == 422
+    assert any(
+        entry["loc"][-1] == "text" and entry["type"] == "missing"
+        for entry in response.json()["detail"]
+    )
+    assert clip not in response.text
+    assert len(response.content) < 500
+
+
 def test_synthesize_num_steps_below_range_rejected(client):
     payload = _valid_payload()
     payload["num_steps"] = 3  # engine minimum is 4

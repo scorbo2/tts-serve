@@ -121,6 +121,7 @@ from tts_engine_common import (
     CoreHealthResponse,
     RELEASE_VERSION,
     CoreSynthesisResponse,
+    add_validation_error_handler,
     build_capabilities,
     capabilities_endpoint,
     cleanup_temp,
@@ -436,6 +437,10 @@ app.add_api_route(
     tags=["System"],
     summary="Machine-readable description of the request parameters",
 )
+
+# FastAPI's default 422 echoes the rejected body back -- on a voice-cloning
+# server that body is someone's reference recording (issue #78).
+add_validation_error_handler(app)
 
 # ---------------------------------------------------------------------------
 # Runtime — thin wrapper around the LuxTTS model

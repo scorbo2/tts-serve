@@ -107,6 +107,40 @@ class SynthesisRequest(BaseModel):
 
 Consequence: a field the engine doesn't know → `422` naming the field. **Pre-work:** audit existing app payloads for fields already being silently dropped today (expected: none, since the app renders from the same LCM — but verify, because this is the one change with teeth).
 
+#### 3.4.1 Loud, but not loquacious: 422 bodies are redacted (issue #78)
+
+Strictness has a billing side. Pydantic v2 attaches the *submitted input* to
+every validation error, and for `missing`, `extra_forbidden` and model
+(cross-field) errors that input is the **entire request body** — which on these
+servers routinely means a multi-megabyte base64 voice clip. Measured before the
+fix: a 9,066,706-byte request rejected for a typo returned a 9,066,923-byte
+response re-transmitting the user's reference recording.
+
+So D5 stands unchanged (typos still 422, still named), and the response side is
+redacted once, in the shared package:
+
+```python
+# impl/server_<engine>.py, next to the app construction
+from tts_engine_common import add_validation_error_handler
+
+add_validation_error_handler(app)   # replaces FastAPI's echoing 422 handler
+```
+
+Policy: `audio_base64` / `*_audio_base64` inputs are counted, never echoed
+(`<3840060 chars omitted>`); other oversized strings get a 200-char preview that
+states the real length; dict/list inputs are *walked* (a clip inside a body echo
+is the case a name-only check misses); `inf`/`nan` are spelled out (Starlette
+cannot serialize them, which turned a client's 422 into a server 500); and the
+error list is capped at 100 with a `too_many_errors` note. `loc`, `msg`, `type`
+and `ctx` are never touched — a 422 that cannot be acted on pushes clients back
+to guessing at the schema.
+
+`impl/tests/test_error_contract.py` asserts all of this against every registered
+server, including that each app's `RequestValidationError` slot holds *the*
+shared handler (which is why the handler is a single module-level function
+rather than a per-app closure). Do **not** add a `schema_version` bump for this:
+the request vocabulary is unchanged and only error-body `input` values shrank.
+
 ### 3.5 Versioning & forward compatibility
 
 - Additive changes (new parameter, new optional doc field, new enum value): **no** `schema_version` bump. App rules: ignore unknown doc *fields*; render unknown *widget types* via the raw-JSON escape hatch (§4.3).
@@ -229,6 +263,7 @@ tts-engine-common/
     models.py            # ParamSpec, Capabilities, ReferenceAudioSpec
     derive.py            # build_capabilities(), JSON-schema normalizer
     route.py             # capabilities_endpoint(doc) -> FastAPI route factory
+    errors.py            # add_validation_error_handler(app) — redacted 422 bodies
     core.py              # CORE_FIELDS = {"text", "audio_base64", "language", "seed"}
   tests/
     test_derive.py       # mapping table tests (incl. anyOf-optional, enum, bounds)
