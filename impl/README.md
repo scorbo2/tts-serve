@@ -315,12 +315,15 @@ What is covered:
   `SERVER_MODULES`) — a new engine that skips the registration is covered by
   none of them, so the registration step is part of adding an engine.
   `test_language_contract.py` (docs/02), `test_versioning_contract.py`
-  (`RELEASE_VERSION` in `/health`, `schema_version` in `/capabilities`), and
+  (`RELEASE_VERSION` in `/health`, `schema_version` in `/capabilities`),
   `test_device_contract.py` (docs/01 D8: the device string is parsed by the
   shared grammar, the engine's own family set is declared as data, and the
   "does this GPU exist" check runs in the load path before the checkpoint —
   that file also globs `impl/server_*.py` and fails on an unregistered
-  server). The device test's grammar cases import each server in a **fresh
+  server), and `test_error_contract.py` (docs/01 §3.4.1: every server registers
+  the shared redacting 422 handler, so a rejected request never gets its own
+  multi-megabyte reference clip back). The device test's grammar cases import
+  each server in a **fresh
   subprocess** with the device variable overridden, because the in-process
   suite pins that variable (`tests/_bootstrap.py`) and the grammar runs at
   import.

@@ -37,6 +37,9 @@ a field's `name` or `type`) are rejected at import time.
 | `write_temp_audio(raw_bytes, directory) -> str` / `cleanup_temp(path)` | One-shot UUID-named staging + best-effort removal. For engines that read the prompt once and do not cache by path. |
 | `CORE_FIELDS` | The common vocabulary: `{"text", "audio_base64", "reference_text", "language", "seed"}`. Fields in this set are tagged `group: "common"` in the document. |
 | `SCHEMA_VERSION` | Currently `2`; bump only on breaking document changes. |
+| `add_validation_error_handler(app)` | Replace FastAPI's default 422 handler with the shared **redacting** one. Every tts-serve server calls this exactly once (see [Error responses](#error-responses-never-echo-the-payload)). |
+| `redact_value(value, *, field="", limit=200)` | The rule behind it, exposed: one submitted value → a small, JSON-safe summary (bulk audio fields become `<N chars omitted>`, other long strings become a `… (N chars)` preview). |
+| `redact_validation_errors(errors)` / `validation_error_response(exc)` | The error-list and `JSONResponse` layers of the same policy, for tests and for hand-rolled apps. |
 
 ### Minimal usage
 
@@ -79,6 +82,75 @@ app.add_api_route("/capabilities", capabilities_endpoint(doc), methods=["GET"])
 `/capabilities` now describes `text`/`audio_base64` as required
 (`group: "common"`), `seed`/`temperature` as optional with their bounds, and
 `temperature` with `step: 0.05, advanced: true`.
+
+## Error responses: never echo the payload
+
+Pydantic v2 puts the *submitted input* in every validation error, and when the
+error is not attached to one small scalar field the input is the **whole request
+body**:
+
+| Error | `loc` | `input` |
+|---|---|---|
+| `missing` (a required field omitted) | `["body", "text"]` | the entire body |
+| model / cross-field validator | `["body"]` | the entire body |
+| `extra_forbidden` (a typo'd field) | `["body", "typo"]` | the typo's value |
+| field bound (`string_too_long`, …) | `["body", "audio_base64"]` | that field's value |
+
+On a voice-cloning server the body carries a multi-megabyte base64 recording, so
+FastAPI's default handler answered a typo with a copy of the user's reference
+clip — 9,066,706 bytes in, 9,066,923 bytes out (issue #78) — and dropped that
+clip into every error tracker, debug proxy and log shipper in between.
+
+Every server therefore registers the shared handler next to its app:
+
+```python
+from tts_engine_common import add_validation_error_handler
+
+app = FastAPI(title="...", version=RELEASE_VERSION, lifespan=lifespan)
+app.add_api_route("/capabilities", capabilities_endpoint(CAPABILITIES), methods=["GET"])
+
+# FastAPI's default 422 echoes the rejected body back -- on a voice-cloning
+# server that body is someone's reference recording (issue #78).
+add_validation_error_handler(app)
+```
+
+What a redacted 422 looks like (same shape clients already parse — `loc`, `msg`,
+`type` and the bound in `ctx` are untouched):
+
+```jsonc
+{
+  "detail": [
+    {
+      "type": "missing",
+      "loc": ["body", "text"],
+      "msg": "Field required",
+      "input": {                       // the whole body, walked and redacted
+        "audio_base64": "<3840060 chars omitted>",
+        "reference_text": "A short, exact transcript of the reference clip."
+      }
+    }
+  ]
+}
+```
+
+The rules, in order:
+
+- a field named `audio_base64` or `*_audio_base64` (`emotion_audio_base64`) is
+  **counted, never echoed** — at any length, wherever it appears in the input;
+- any other string longer than `INPUT_PREVIEW_LIMIT` (200) keeps a head preview
+  and reports its true length;
+- dicts and lists are walked (to a bounded depth), so a clip *inside* a body
+  echo is caught by the same rule — this is the case a field-name-only check
+  misses, and the one that produced the 9 MB response;
+- `inf`/`nan` become `"inf"`/`"nan"`: Starlette serializes with
+  `allow_nan=False`, and an unserializable input used to turn the client's 422
+  into a server 500;
+- at most 100 errors are listed (one per unknown key would otherwise scale with
+  whatever the client POSTed), with a trailing `too_many_errors` note saying how
+  many were dropped.
+
+Nothing else is hidden. A 422 that names nothing is how a client ends up guessing
+at the schema instead of reading `/capabilities`.
 
 ## The capabilities document
 
@@ -156,6 +228,10 @@ Notes:
 - The document is static for the server's lifetime (it describes the request
   schema, which is fixed at import time). No `Cache-Control` header is sent:
   clients re-interrogate on every connection and must see changes immediately.
+- 422 bodies are redacted (see
+  [Error responses](#error-responses-never-echo-the-payload)): never match an
+  error's `input` against your own request to tell the difference between two
+  rejected payloads — compare `loc` and `type`.
 
 ## Testing
 
@@ -164,6 +240,8 @@ python -m pytest tests/
 ```
 
 The suite covers the schema-derivation mapping table (bounds, enums, unions,
-required-ness, overrides, error paths) and the response sanitizers. The
-engine servers' own tests (in `impl/tests/`) snapshot the live
-`/capabilities` output end-to-end.
+required-ness, overrides, error paths), the response sanitizers, and the 422
+redaction rules (`test_errors.py`). The engine servers' own tests (in
+`impl/tests/`) snapshot the live `/capabilities` output end-to-end, and
+`impl/tests/test_error_contract.py` asserts every server actually registered the
+shared handler and never echoes a clip back.

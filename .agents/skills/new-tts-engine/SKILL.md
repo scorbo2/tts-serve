@@ -74,7 +74,10 @@ Follow the section layout of `server_chatterbox.py` exactly:
    (UI sugar — `step`, `advanced` — only; overrides that contradict validation are rejected at import).
 8. **`app` + `lifespan`** — load the model at startup; on shutdown `del` the model and
    `torch.cuda.empty_cache()`.
-9. **`/capabilities` route** — `app.add_api_route("/capabilities", capabilities_endpoint(CAPABILITIES), ...)`.
+9. **`/capabilities` route + the shared 422 handler** — `app.add_api_route("/capabilities", capabilities_endpoint(CAPABILITIES), ...)`, then
+   `add_validation_error_handler(app)` right after it (docs/01 §3.4.1: without it a 422 re-transmits
+   the client's multi-MB `audio_base64`; `test_error_contract.py` asserts the app's
+   `RequestValidationError` slot holds that shared handler — a hand-rolled or missing handler fails).
 10. **Runtime** — dataclass + lazy `_get_runtime()`; `_synthesis_lock = threading.Lock()`
     where the model has shared mutable state. If the server guards device availability,
     its `_check_device_available()` runs inside `_get_runtime()` **before** the loader —
@@ -206,6 +209,9 @@ Copy `test_server_chatterbox.py`'s structure:
 - 422 validation battery: unknown field, `{}`, empty text, whitespace-only text, empty
   audio, bad enum member, out-of-range for each numeric field. For boolean fields use
   **non-coercible** values — Pydantic v2 lax mode coerces `"yes"`/`"true"`/`"1"`.
+  Don't add per-server "the 422 didn't echo my clip" tests: that contract runs once for
+  every server in `impl/tests/test_error_contract.py` (only the oversized-clip path is
+  pinned against one real server, in `test_server_omnivoice.py`, because it costs a 10 MB upload).
 - Language contract (docs/02): the common battery — 422 for garbage / uppercase /
   full names / non-strings, null/empty → `en`, the capabilities default, and the
   `auto` sentinel per declaration — lives once in `impl/tests/test_language_contract.py`.
@@ -234,14 +240,18 @@ Copy `test_server_chatterbox.py`'s structure:
    optional. The server must express its device posture (the four D8 declarations, or
    `DEVICE_ENV = None` when the engine has no knob) — copy-pasting an old server's
    device check fails here rather than in production.
-6. Regenerate and review: `python impl/tests/update_snapshots.py`, then
+6. `impl/tests/test_error_contract.py` — add `server_<name>` to `SERVER_MODULES` (same
+   glob test). It asserts the server registered `add_validation_error_handler(app)` and
+   that no 422 echoes back a `*audio_base64` field the capabilities document advertises —
+   so a 422 handler of your own, or none at all, fails here.
+7. Regenerate and review: `python impl/tests/update_snapshots.py`, then
    `git diff impl/tests/snapshots/`. Never hand-edit a snapshot — capabilities are derived
    from the Pydantic model (D4).
-7. Add `impl/server_<name>.md` with engine notes and installation/run instructions.
+8. Add `impl/server_<name>.md` with engine notes and installation/run instructions.
    Follow the pattern of other server-specific markdown files in `impl`. If Phase 6 adds an
    env, include an "Alternative: from a local <Engine> git checkout (uv)" section after the
    pip recipe (model: `impl/server_chatterbox.md`).
-8. Docs: add link to engine-specific doc to `impl/README.md` and the root `README.md` Engines list.
+9. Docs: add link to engine-specific doc to `impl/README.md` and the root `README.md` Engines list.
    Update `AGENTS.md` which tracks a list and a count of supported engines - add known quirks
    for the new engine if relevant. Use the existing engine entries as a guide; keep it brief.
 

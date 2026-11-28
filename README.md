@@ -212,6 +212,7 @@ supplementing it with a newer/supplemental one. This avoids code/spec drift over
     voices and zero-shot cloning; 24 kHz; also runnable from a local engine
     checkout via `envs/kittentts/` (#60)
   - Cleanup: device selection follows shared contract across every server (#73)
+  - Fix: 422 no longer echoes huge payload back to client. (#78)
   - Added support for Pocket TTS: CPU-only, 24 kHz, zero-shot cloning or one
     of the checkpoint's preset voices; per-process language via
     `POCKET_TTS_MODEL` (#56)
