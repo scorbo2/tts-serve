@@ -2,8 +2,13 @@
 
 Deliberately pure fastapi + pydantic — no torch, no engine libraries — so it
 installs light, imports with no side effects, and tests on any dev box.
+
+``audio`` is the one module that touches NumPy and soundfile, and it imports
+them inside its function bodies: importing this package never needs them, only
+answering a synthesis request does.
 """
 
+from .audio import FULL_SCALE, numpy_to_wav_bytes, sanitize_audio_samples
 from .core import (
     CORE_FIELDS,
     RELEASE_VERSION,
@@ -57,6 +62,7 @@ __all__ = [
     "CORE_FIELDS",
     "DEFAULT_DEVICE_FAMILIES",
     "DEFAULT_LANGUAGE",
+    "FULL_SCALE",
     "INPUT_PREVIEW_LIMIT",
     "RELEASE_VERSION",
     "SCHEMA_VERSION",
@@ -81,11 +87,13 @@ __all__ = [
     "is_bulk_field",
     "is_language_code",
     "normalize_language",
+    "numpy_to_wav_bytes",
     "parse_device",
     "redact_validation_error",
     "redact_validation_errors",
     "redact_value",
     "require_cuda_available",
+    "sanitize_audio_samples",
     "spec_from_schema",
     "stage_audio",
     "temp_audio_dir",

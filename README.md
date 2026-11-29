@@ -111,7 +111,8 @@ for how the endpoint is generated.
 
 ```
 tts-engine-common/   Shared FastAPI/Pydantic package (no torch): capabilities
-                     derivation, core models, /capabilities route, helpers.
+                     derivation, core models, /capabilities route, audio staging
+                     and the one output WAV encoder, helpers.
 impl/                The engine servers + their (GPU-free) tests.
 envs/                Optional per-engine uv environments (local engine checkouts).
 tools/               speak.py command-line testing tool; serve.py envs/ launcher.
@@ -220,3 +221,4 @@ supplementing it with a newer/supplemental one. This avoids code/spec drift over
     of the checkpoint's preset voices; per-process language via
     `POCKET_TTS_MODEL` (#56)
   - Minor code cleanup for PocketTTS (#79)
+  - Fix: the WAV output encoder is shared by every server now. (#80)

@@ -146,6 +146,7 @@ from tts_engine_common import (
     compute_rtf,
     decode_base64,
     normalize_language,
+    numpy_to_wav_bytes,
     parse_device,
     require_cuda_available,
     validate_language_code,
@@ -864,7 +865,7 @@ def synthesize(req: SynthesisRequest) -> SynthesisResponse:
         rtf = compute_rtf(time_used, len(audio_array), sample_rate)
 
         # Encode the output WAV to base64.
-        audio_bytes = _numpy_to_wav_bytes(audio_array, sample_rate)
+        audio_bytes = numpy_to_wav_bytes(audio_array, sample_rate)
         audio_b64 = base64.b64encode(audio_bytes).decode("ascii")
 
         audio_duration = len(audio_array) / sample_rate if sample_rate else 0.0
@@ -1195,29 +1196,6 @@ def _first_waveform(runtime: Audio8Runtime, result: Any) -> np.ndarray:
     waveforms, waveform_lengths = runtime.model.decode_audio(result.codes)
     trimmed = waveforms[0, : int(waveform_lengths[0])]
     return trimmed.float().cpu().numpy()
-
-
-def _numpy_to_wav_bytes(audio_array: np.ndarray, sample_rate: int) -> bytes:
-    """Convert a numpy audio array to WAV-encoded bytes (PCM_16)."""
-    buffer = io.BytesIO()
-    # NaN/inf survive np.clip (np.clip(nan) is still nan), and libsndfile turns
-    # them into full-scale PCM samples -- measured on this box: nan -> -32768,
-    # +inf -> +32767.  A single NaN anywhere in the codec output would otherwise
-    # ship as loud clicks the client blames on the model.
-    #
-    # The clamp stays for the same reason: libsndfile 0.14 happens to saturate
-    # out-of-range floats rather than wrap them (measured: 1.5 -> 32767), but
-    # that is a property of whichever libsndfile is installed, not of this
-    # server.  Don't make the client's audio depend on it.
-    sanitized = np.nan_to_num(audio_array, nan=0.0, posinf=1.0, neginf=-1.0)
-    sf.write(
-        buffer,
-        np.clip(sanitized, -1.0, 1.0),
-        sample_rate,
-        format="WAV",
-        subtype="PCM_16",
-    )
-    return buffer.getvalue()
 
 
 # ---------------------------------------------------------------------------

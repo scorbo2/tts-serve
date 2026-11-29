@@ -71,6 +71,7 @@ from tts_engine_common import (
     compute_rtf,
     decode_base64,
     normalize_language,
+    numpy_to_wav_bytes,
     parse_device,
     require_cuda_available,
 )
@@ -535,7 +536,7 @@ def synthesize(req: SynthesisRequest) -> SynthesisResponse:
 
         rtf = compute_rtf(time_used, len(wav), sr)
 
-        audio_bytes = _numpy_to_wav_bytes(wav, sr)
+        audio_bytes = numpy_to_wav_bytes(wav, sr)
         audio_b64 = base64.b64encode(audio_bytes).decode("ascii")
 
         audio_duration = len(wav) / sr if sr else 0.0
@@ -590,21 +591,6 @@ def _decode_wav(raw_bytes: bytes) -> tuple[np.ndarray, int]:
     if wav.ndim > 1:  # multi-channel -> mono (the engine expects 1-D)
         wav = wav.mean(axis=1)
     return wav, sr
-
-
-def _numpy_to_wav_bytes(audio_array: np.ndarray, sample_rate: int) -> bytes:
-    """Convert a numpy audio array to WAV-encoded bytes (PCM_16)."""
-    buffer = io.BytesIO()
-    # Clip to [-1, 1]: the PCM_16 conversion wraps out-of-range floats instead
-    # of clamping them, which would produce crackling artifacts.
-    sf.write(
-        buffer,
-        np.clip(audio_array, -1.0, 1.0),
-        sample_rate,
-        format="WAV",
-        subtype="PCM_16",
-    )
-    return buffer.getvalue()
 
 
 # ---------------------------------------------------------------------------

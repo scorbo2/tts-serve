@@ -104,6 +104,7 @@ from tts_engine_common import (
     compute_rtf,
     decode_base64,
     normalize_language,
+    numpy_to_wav_bytes,
     parse_device,
     require_cuda_available,
     stage_audio,
@@ -742,7 +743,7 @@ def synthesize(req: SynthesisRequest) -> SynthesisResponse:
 
     rtf = compute_rtf(time_used, len(wav), sr)
 
-    audio_bytes = _numpy_to_wav_bytes(wav, sr)
+    audio_bytes = numpy_to_wav_bytes(wav, sr)
     audio_b64 = base64.b64encode(audio_bytes).decode("ascii")
 
     audio_duration = len(wav) / sr if sr else 0.0
@@ -810,26 +811,17 @@ def seed_everything(seed: int) -> None:
 
 
 def _to_float_mono(wav: object) -> np.ndarray:
-    """Normalize the engine's int16 (N, 1) output to a 1-D float in [-1, 1]."""
+    """Normalize the engine's int16 (N, 1) output to a 1-D float array.
+
+    Only the dtype/shape normalisation happens here.  The [-1, 1] clamp and the
+    NaN/inf guard that this function used to call "clipping" belong to the
+    shared encoder -- a clip passes NaN straight through, and fifteen copies of
+    that clip were fifteen chances to forget the NaN half.
+    """
     array = np.asarray(wav)
     if array.dtype == np.int16:
         array = array.astype(np.float32) / 32768.0
-    # Clip to [-1, 1]: the PCM_16 conversion wraps out-of-range floats instead
-    # of clamping them, which would produce crackling artifacts.
-    return np.clip(array, -1.0, 1.0).reshape(-1)
-
-
-def _numpy_to_wav_bytes(audio_array: np.ndarray, sample_rate: int) -> bytes:
-    """Convert a numpy audio array to WAV-encoded bytes (PCM_16)."""
-    buffer = io.BytesIO()
-    sf.write(
-        buffer,
-        audio_array,
-        sample_rate,
-        format="WAV",
-        subtype="PCM_16",
-    )
-    return buffer.getvalue()
+    return array.reshape(-1)
 
 
 # ---------------------------------------------------------------------------

@@ -242,7 +242,7 @@ def fake_model(monkeypatch):
         ),
     )
     monkeypatch.setattr(srv, "seed_everything", seeds.append)
-    monkeypatch.setattr(srv, "_numpy_to_wav_bytes", lambda a, sr: b"RIFF-fake-wav")
+    monkeypatch.setattr(srv, "numpy_to_wav_bytes", lambda a, sr: b"RIFF-fake-wav")
     srv._voice_states.clear()
     model.seeds = seeds
     yield model

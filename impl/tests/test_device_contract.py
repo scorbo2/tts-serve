@@ -29,8 +29,6 @@ environment at *import* time, and an in-process re-import would also replay
 the pydantic core-schema caching the language contract tests exist to guard.
 """
 
-import ast
-import inspect
 import json
 import os
 import re
@@ -39,6 +37,7 @@ import sys
 
 import pytest
 from _bootstrap import COMMON_SRC, IMPL_DIR, STUBS_DIR
+from helpers import moduleCode
 from tts_engine_common.devices import (
     DEVICE_FAMILIES as GRAMMAR_FAMILIES,
     DeviceSpec,
@@ -124,25 +123,6 @@ def server_module(request):
     return request.param
 
 
-def _source(server_module) -> str:
-    """The module's source, minus its docstring and comment lines.
-
-    Prose about devices is exactly what this repo documents thoroughly, so any
-    check of "did the code hand-roll a grammar" has to look at code only.
-    """
-    src = inspect.getsource(server_module)
-    tree = ast.parse(src)
-    if tree.body and isinstance(tree.body[0], ast.Expr):
-        node = tree.body[0].value
-        if isinstance(node, ast.Constant) and isinstance(node.value, str):
-            lines = src.splitlines(keepends=True)
-            del lines[node.lineno - 1 : node.end_lineno]
-            src = "".join(lines)
-    return "\n".join(
-        line for line in src.splitlines() if not line.lstrip().startswith("#")
-    )
-
-
 def _has_device_knob(server_module) -> bool:
     return getattr(server_module, "DEVICE_ENV", None) is not None
 
@@ -200,7 +180,7 @@ def test_serverDeclaresDevicePostureExplicitly(server_module):
 def test_declaredEnvVarIsTheOneTheModuleActuallyReads(server_module):
     # GIVEN the *_DEVICE names the module's code mentions,
     literals = set(
-        re.findall(r"[\"']([A-Za-z0-9_]*_DEVICE)[\"']", _source(server_module))
+        re.findall(r"[\"']([A-Za-z0-9_]*_DEVICE)[\"']", moduleCode(server_module))
     )
 
     # THEN the declared name is the one it reads, and nothing else is read
@@ -465,7 +445,7 @@ def test_guardRunsInsideTheLoadPath(server_module):
     # box cannot serve never reaches the checkpoint download has to be
     # structural, not prose in a docstring.
     _skip_unless_guarded(server_module)
-    src = _source(server_module)
+    src = moduleCode(server_module)
     assert src.count("_check_device_available(") >= 2, (
         f"{server_module.__name__} defines _check_device_available but never "
         "calls it from its load path"
@@ -518,7 +498,7 @@ def test_noServerHandRollsADeviceGrammar(server_module):
     # THEN none of the six historical variants reappears.  This is the test a
     # new engine fails by copy-pasting an old server instead of declaring its
     # capability through the shared parser.
-    src = _source(server_module)
+    src = moduleCode(server_module)
     for pattern, why in _FORBIDDEN_PATTERNS:
         found = re.search(pattern, src)
         assert found is None, f"{server_module.__name__} reintroduces {why}: {found}"
@@ -538,6 +518,6 @@ def test_serversWithoutAKnobDoNotReadOne(server_module):
     # added later must come with the declarations above.
     if _has_device_knob(server_module):
         pytest.skip("server has a device knob")
-    src = _source(server_module)
+    src = moduleCode(server_module)
     assert not re.search(r"os\.getenv\(\s*[\"'][A-Za-z0-9_]*_DEVICE[\"']", src)
     assert not hasattr(server_module, "_check_device_available")

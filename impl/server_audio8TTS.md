@@ -376,9 +376,12 @@ every request), so nothing about the on-disk state affects reproducibility.
 - **Out-of-range samples never ship as full-scale PCM.** The codec can hand
   back a waveform that is not finite, and `np.clip` does nothing to NaN/inf
   (`np.clip(nan)` is still NaN) while libsndfile writes them at digital full
-  scale (measured: `nan → -32768`, `+inf → +32767`). The encoder runs
+  scale (measured here: `nan → -32768`, `+inf → +32767`). The encoder runs
   `np.nan_to_num` before the clamp, so a NaN becomes silence instead of a
-  crack that the client blames on the model.
+  crack that the client blames on the model. That encoder is no longer
+  Audio8-only: it is `tts_engine_common.audio.numpy_to_wav_bytes`, shared by
+  every tts-serve server since issue #80 — this is where the measurement came
+  from, and where the guard was before it was hoisted.
 - **The engine CLI's `--retry-badcase-layers` is deliberately not exposed.**
   The vendor's own inference guide says those layers "do not match Realistic
   Air", so the server offers no env var for them. Same reasoning for the CLI's

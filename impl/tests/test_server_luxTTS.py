@@ -330,7 +330,7 @@ def fake_engine(monkeypatch):
         ),
     )
     # numpy/soundfile are stubs on a GPU-free box: skip the WAV encoding.
-    monkeypatch.setattr(srv, "_numpy_to_wav_bytes", lambda arr, sr: b"RIFFfake")
+    monkeypatch.setattr(srv, "numpy_to_wav_bytes", lambda arr, sr: b"RIFFfake")
     return engine
 
 

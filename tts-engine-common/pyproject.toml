@@ -22,7 +22,10 @@ classifiers = [
     "Topic :: Multimedia :: Sound/Audio :: Speech",
 ]
 # Deliberately small: fastapi + pydantic only. No torch, no engine libraries —
-# this package must import (and test) on any dev box without a GPU.
+# this package must import (and test) on any dev box without a GPU. The
+# optional 'audio' extra below is not needed to import the package (its two
+# libraries are imported inside function bodies); it lists what the shared WAV
+# encoder needs when it is actually called.
 dependencies = [
     "fastapi>=0.100",
     "pydantic>=2.0",
@@ -32,6 +35,15 @@ dependencies = [
 test = [
     "pytest>=7",
     "httpx>=0.24",
+]
+# The output encoder in audio.py needs NumPy and soundfile at *call* time, not
+# at import time (it imports them inside the function bodies, so this package
+# still imports on a CPU-only box -- D7).  Servers install soundfile anyway and
+# get numpy with torch, so this stays an extra rather than a required dep; the
+# `audio` extra is what the encoder's own tests exercise.
+audio = [
+    "numpy>=1.20",
+    "soundfile>=0.12",
 ]
 
 [tool.setuptools.packages.find]
