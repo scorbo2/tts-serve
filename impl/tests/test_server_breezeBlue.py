@@ -460,3 +460,123 @@ def test_synthesize_no_generated_audio_returns_500(client, monkeypatch):
     response = _post(client, _valid_payload())
     assert response.status_code == 500
     assert "produced no audio" in response.json()["detail"].lower()
+
+
+class _RecordingLogger:
+    """Collects the server's log lines with loguru's ``{}`` formatting applied.
+
+    The suite's loguru stub is a no-op, so a request's lines are otherwise
+    invisible to a test -- and "which request wrote this line?" is precisely
+    what issue #82 is about.
+    """
+
+    def __init__(self):
+        self.lines: list[str] = []
+
+    def _record(self, message, args):
+        self.lines.append(message.format(*args))
+
+    def info(self, message, *args, **kwargs):
+        self._record(message, args)
+
+    def warning(self, message, *args, **kwargs):
+        self._record(message, args)
+
+    def error(self, message, *args, **kwargs):
+        # exc_info=True is a no-op here; the recorded text is what matters.
+        self._record(message, args)
+
+    def debug(self, message, *args, **kwargs):
+        self._record(message, args)
+
+    def lines_containing(self, needle: str) -> list[str]:
+        return [line for line in self.lines if needle in line]
+
+
+@pytest.fixture
+def recording_logger(monkeypatch):
+    recorder = _RecordingLogger()
+    monkeypatch.setattr(srv, "logger", recorder)
+    return recorder
+
+
+def test_synthesize_logLines_everyLineCarriesTheResponseFid(
+    client, fake_streaming, recording_logger
+):
+    # GIVEN one synthesis request against a recording logger,
+    # WHEN it completes,
+    # THEN the entry and completion lines the client's fid can be grepped
+    # for are the response's own fid -- not a second id minted afterwards:
+    response = _post(client, _valid_payload())
+    assert response.status_code == 200
+    fid = response.json()["fid"]
+
+    entry = recording_logger.lines_containing("Synthesizing:")
+    complete = recording_logger.lines_containing("Synthesis complete:")
+    assert len(entry) == 1 and len(complete) == 1, recording_logger.lines
+
+    for line in entry + complete:
+        assert line.startswith(f"[{fid}] "), line
+
+
+def test_synthesize_twoConcurrentRequests_logLinesDoNotShareAnId(
+    client, fake_streaming, recording_logger
+):
+    # GIVEN two requests through the same fake engine (the interleaving the
+    # reporter hit with four clients),
+    # WHEN both complete,
+    # THEN each pair of lines carries its own id, and the two ids differ:
+    first = _post(client, _valid_payload()).json()["fid"]
+    second = _post(client, _valid_payload()).json()["fid"]
+    assert first != second
+
+    entry = recording_logger.lines_containing("Synthesizing:")
+    assert len(entry) == 2, recording_logger.lines
+    assert sorted(line.split("]")[0][1:] for line in entry) == sorted([first, second])
+
+
+def test_synthesize_500Detail_namesTheRequestTheFailureLogDescribes(
+    client, monkeypatch, recording_logger
+):
+    # GIVEN an engine that explodes mid-request (the catch-all path, which is
+    # the only one that logs a traceback the client cannot see),
+    # WHEN the request comes back 500,
+    # THEN the id in the client's detail is the id on that traceback's line --
+    # the free correlation key issue #82 asked for:
+    _install_fake_streaming(monkeypatch, [0.0] * (srv.SAMPLE_RATE // 10))
+
+    def _explode(*args, **kwargs):
+        raise RuntimeError("the engine fell over")
+
+    monkeypatch.setattr(srv, "prepare_inputs", _explode)
+
+    response = _post(client, _valid_payload())
+    assert response.status_code == 500
+
+    failure = recording_logger.lines_containing("Synthesis failed:")
+    assert len(failure) == 1, recording_logger.lines
+    logged_fid = failure[0].split("]")[0][1:]
+
+    detail = response.json()["detail"]
+    assert "the engine fell over" in detail
+    assert detail.endswith(f"[fid {logged_fid}]"), detail
+
+
+def test_synthesize_deliberate500_detailNamesTheRequestThatAskedForIt(
+    client, monkeypatch, recording_logger
+):
+    # GIVEN a degenerate generation (no chunks) -- a 500 the server raises on
+    # purpose, so it never reaches the "Synthesis failed" handler at all,
+    # WHEN the request comes back 500,
+    # THEN its detail still names an id, and that id is the one this request's
+    # own "Synthesizing:" line was written with:
+    _install_fake_streaming(monkeypatch, audio=None)
+
+    response = _post(client, _valid_payload())
+    assert response.status_code == 500
+
+    entry = recording_logger.lines_containing("Synthesizing:")
+    assert len(entry) == 1, recording_logger.lines
+    assert response.json()["detail"].endswith(
+        f"[fid {entry[0].split(']')[0][1:]}]"
+    ), response.json()["detail"]

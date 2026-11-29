@@ -98,7 +98,6 @@ import os
 import random
 import threading
 import time
-import uuid
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import Literal
@@ -138,6 +137,7 @@ from tts_engine_common import (
     canonical_language_literal,
     compute_rtf,
     decode_base64,
+    new_request_id,
     normalize_language,
     numpy_to_wav_bytes,
     parse_device,
@@ -371,7 +371,11 @@ class SynthesisRequest(BaseModel):
 class SynthesisResponse(CoreSynthesisResponse):
     """The synthesis result (core fields from tts_engine_common, plus fid)."""
 
-    fid: str = Field(..., description="Request ID (internal).")
+    fid: str = Field(
+        ...,
+        description="Per-request id; prefixes this request's server log "
+        "lines and closes the detail of any 500 it raises.",
+    )
 
 
 class HealthResponse(CoreHealthResponse):
@@ -591,14 +595,19 @@ def synthesize(req: SynthesisRequest) -> SynthesisResponse:
     The full parameter list is documented at GET /capabilities; the request
     schema mirrors it exactly (same model, no drift).
     """
+    # Minted at entry, not at response time (issue #82): every log line this
+    # request writes is labelled with it, and a 500 can name it.
+    fid = new_request_id()
+
     runtime = _get_runtime()
 
     # Resolve randomised seed for reproducibility.
     seed = req.seed if req.seed is not None else random.randint(SEED_MIN, SEED_MAX)
 
     logger.info(
-        "Synthesizing: seed={}, mode={}, text_len={}, ref_text_len={}, "
+        "[{}] Synthesizing: seed={}, mode={}, text_len={}, ref_text_len={}, "
         "lang={}, cfg={:.1f}, sigma={:.2f}, temperature={:.2f}",
+        fid,
         seed,
         "in-context-clone" if req.reference_text else "speaker-embedding-only",
         len(req.text),
@@ -660,7 +669,8 @@ def synthesize(req: SynthesisRequest) -> SynthesisResponse:
 
         audio_duration = len(wav) / sample_rate if sample_rate else 0.0
         logger.info(
-            "Synthesis complete: {:.1f} s wall-clock, {:.1f} s audio, RTF={}",
+            "[{}] Synthesis complete: {:.1f} s wall-clock, {:.1f} s audio, RTF={}",
+            fid,
             time_used,
             audio_duration,
             f"{rtf:.3f}" if rtf is not None else "n/a",
@@ -670,7 +680,7 @@ def synthesize(req: SynthesisRequest) -> SynthesisResponse:
             audio_base64=audio_b64,
             sample_rate=sample_rate,
             seed=seed,
-            fid=str(uuid.uuid4()),
+            fid=fid,
             time_used=time_used,
             rtf=rtf,
         )
@@ -678,8 +688,8 @@ def synthesize(req: SynthesisRequest) -> SynthesisResponse:
     except HTTPException:
         raise
     except Exception as exc:
-        logger.error("Synthesis failed: {}", exc, exc_info=True)
-        raise HTTPException(status_code=500, detail=str(exc))
+        logger.error("[{}] Synthesis failed: {}", fid, exc, exc_info=True)
+        raise HTTPException(status_code=500, detail=f"{exc} [fid {fid}]")
 
 
 # ---------------------------------------------------------------------------

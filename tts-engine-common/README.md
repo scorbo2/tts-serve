@@ -32,6 +32,7 @@ a field's `name` or `type`) are rejected at import time.
 | `Capabilities` / `ParamSpec` / `ReferenceAudioSpec` | The document models (all `extra="forbid"`). |
 | `decode_base64(data) -> bytes` | Strict base64 decode (`validate=True`); `ValueError` on malformed input. |
 | `compute_rtf(time_used_s, num_samples, sample_rate) -> float \| None` | Real-time factor; `None` when the duration is zero or the result non-finite. |
+| `new_request_id() -> str` | The per-request correlation id (`fid`) every server mints on the first line of `synthesize()`. **Do not mint one in the response** (see [Request identity](#request-identity-one-fid-per-request)). |
 | `numpy_to_wav_bytes(audio_array, sample_rate) -> bytes` | The output encoder every server calls: sanitise, then 16-bit PCM WAV. **Do not write a WAV in a server** (see [Audio output](#audio-output-one-encoder-for-fifteen-servers)). |
 | `sanitize_audio_samples(samples) -> ndarray` | The arithmetic above the encoder: NaN → silence, ±inf → ±`FULL_SCALE`, then clamp to ±1.0. |
 | `temp_audio_dir(name) -> Path` | Per-server staging directory under the system temp dir (created). Respects `$TMPDIR`. |
@@ -210,6 +211,55 @@ def _tensor_to_wav_bytes(audio_tensor: torch.Tensor, sample_rate: int) -> bytes:
   request needs both — which it already installed for the engine anyway.
 - Multi-channel input is passed through to libsndfile as-is (interleaved or
   `(frames, channels)`); the sanitise is element-wise, so it is channel-safe.
+
+## Request identity: one `fid` per request
+
+Servers are sync handlers, so FastAPI runs them on a threadpool and concurrent
+requests interleave. Until issue #82 every server minted its `fid` in the
+`SynthesisResponse(...)` call at the very end — which meant the log lines above
+it had no id at all, and a 500's traceback could not be pointed at by the client
+holding the error.
+
+Mint the id first, then use it three ways:
+
+```python
+from tts_engine_common import new_request_id
+
+def synthesize(req: SynthesisRequest) -> SynthesisResponse:
+    fid = new_request_id()                     # 1. before anything can log
+
+    logger.info("[{}] Synthesizing: seed={}, text_len={}", fid, seed, len(req.text))
+    try:
+        ...
+        logger.info("[{}] Synthesis complete: {:.1f} s wall-clock", fid, time_used)
+        return SynthesisResponse(..., fid=fid, ...)   # 2. the client's copy
+    except Exception as exc:
+        logger.error("[{}] Synthesis failed: {}", fid, exc, exc_info=True)
+        raise HTTPException(status_code=500, detail=f"{exc} [fid {fid}]")  # 3.
+```
+
+`grep "$(fid from the response)" server.log` then returns exactly one request's
+block, on every engine, in one format.
+
+**Gotchas**
+
+- The prefix is `"[{}] "` at the *front* of the message, with `fid` as the first
+  positional argument. loguru formats positionally, so adding the placeholder
+  without the argument (or vice versa) raises inside the handler — on the error
+  path, which is the worst place to discover it.
+- A request-scoped helper that logs outside `synthesize()` must take `fid` as a
+  parameter. Its warning is otherwise the one line in the log that identifies
+  nothing (LuxTTS's two pre-flight guards are the model for this).
+- `_get_runtime()` is not request-scoped: its lines describe a checkpoint being
+  placed on a device, and the first request to trigger the load does not own
+  them. The contract test excludes it for exactly that reason.
+- 422 responses carry no `fid`: a rejected body never reaches the handler that
+  mints one. The app-wide `Exception` handler cannot name one either — the id is
+  out of scope there — which is why every 500 raised *inside* `synthesize()`
+  names it in its own `detail`.
+- An engine that has its own request id (dots.tts returns one; Breeze TTS 2
+  accepts a `request_id`) gets *ours*. An id that arrives with the result is
+  too late to have labelled the request that caused it.
 
 ## The capabilities document
 

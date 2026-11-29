@@ -2,9 +2,17 @@
 
 from __future__ import annotations
 
+import uuid
+
 import pytest
 
-from tts_engine_common.core import RELEASE_VERSION, SCHEMA_VERSION, compute_rtf, decode_base64
+from tts_engine_common.core import (
+    RELEASE_VERSION,
+    SCHEMA_VERSION,
+    compute_rtf,
+    decode_base64,
+    new_request_id,
+)
 
 
 class TestDecodeBase64:
@@ -113,3 +121,32 @@ class TestReleaseVersion:
         # __all__, so servers never reach into submodules for it:
         assert tts_engine_common.RELEASE_VERSION == RELEASE_VERSION
         assert "RELEASE_VERSION" in tts_engine_common.__all__
+
+
+class TestNewRequestId:
+    def test_newRequestId_returnsUuid4String(self) -> None:
+        # GIVEN the request-id minter every server now uses,
+        # WHEN an id is minted,
+        # THEN it is a UUID v4 string -- what a client sees in the response's
+        # `fid` and what a log grep has to match verbatim:
+        value = new_request_id()
+        assert isinstance(value, str)
+        assert uuid.UUID(value).version == 4
+
+    def test_newRequestId_repeatedCalls_returnDistinctIds(self) -> None:
+        # GIVEN four clients hitting one server at once (issue #82 is the
+        # concurrency report that made the id worth having),
+        # WHEN each request mints its own id,
+        # THEN no two collide, so a log line belongs to exactly one request:
+        ids = [new_request_id() for _ in range(64)]
+        assert len(set(ids)) == len(ids)
+
+    def test_newRequestId_isExportedFromPackageRoot(self) -> None:
+        # GIVEN the package root's public API (same rule as RELEASE_VERSION):
+        import tts_engine_common
+
+        # WHEN inspected,
+        # THEN servers import the minter from the root rather than reaching
+        # into tts_engine_common.core -- and never pasting uuid4 inline:
+        assert tts_engine_common.new_request_id is new_request_id
+        assert "new_request_id" in tts_engine_common.__all__
