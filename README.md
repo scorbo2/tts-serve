@@ -101,6 +101,21 @@ Core response fields:
 | `rtf` | Real-time factor (`time_used` / audio duration), or `null` if not computable |
 | `fid` | Per-request id (engine extras follow, e.g. `num_steps`) |
 
+**Tracking one request.** That `fid` is minted the moment your request arrives,
+so it is on every line the server logs about it and on the end of any error it
+causes:
+
+```
+2026-11-28 14:02:11 | INFO | server_qwen3TTS:synthesize - [9f3c1a…f0] Synthesizing: seed=42, text_len=44, …
+2026-11-28 14:02:19 | INFO | server_qwen3TTS:synthesize - [9f3c1a…f0] Synthesis complete: 8.4 s wall-clock, 6.1 s audio, RTF=1.372
+```
+
+With four clients hammering one server, `grep "9f3c1a" server.log` (or the full
+id from the response) gives you exactly one request's block — and a 500 answers
+with `detail: "… [fid 9f3c1a…]"`, so the report you file points at the
+traceback you cannot see. 422s carry no id: a rejected body never reaches the
+handler that mints one.
+
 Everything else an engine supports is advertised in `GET /capabilities` with
 type, default, bounds, enum, and step info — see
 [`docs/01-server-generification.md`](docs/01-server-generification.md) for the
@@ -222,3 +237,4 @@ supplementing it with a newer/supplemental one. This avoids code/spec drift over
     `POCKET_TTS_MODEL` (#56)
   - Minor code cleanup for PocketTTS (#79)
   - Fix: the WAV output encoder is shared by every server now. (#80)
+  - Generate fid at the start of each request, not at the end. (#82)

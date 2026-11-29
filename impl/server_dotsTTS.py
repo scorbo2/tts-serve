@@ -64,6 +64,7 @@ from tts_engine_common import (
     capabilities_endpoint,
     cleanup_temp,
     decode_base64,
+    new_request_id,
     normalize_language,
     numpy_to_wav_bytes,
     temp_audio_dir,
@@ -200,7 +201,11 @@ class SynthesisRequest(BaseModel):
 class SynthesisResponse(CoreSynthesisResponse):
     """The synthesis result (core fields from tts_engine_common, plus extras)."""
 
-    fid: str = Field(..., description="Request ID (internal).")
+    fid: str = Field(
+        ...,
+        description="Per-request id; prefixes this request's server log "
+        "lines and closes the detail of any 500 it raises.",
+    )
     num_steps: int = Field(..., description="Flow-matching sampling steps used.")
 
 
@@ -380,14 +385,22 @@ def synthesize(req: SynthesisRequest) -> SynthesisResponse:
     The full parameter list is documented at GET /capabilities; the request
     schema mirrors it exactly (same model, no drift).
     """
+    # Minted at entry, not at response time (issue #82): every log line this
+    # request writes is labelled with it, and a 500 can name it.  The runtime
+    # hands back its own id in the result dict, which is exactly the problem:
+    # it exists only once generation is over, so it cannot label the request or
+    # outlive a failure.  Ours is the one in the response body.
+    fid = new_request_id()
+
     runtime = _get_runtime()
 
     # Resolve randomised seed.
     seed = req.seed if req.seed is not None else random.randint(SEED_MIN, SEED_MAX)
 
     logger.info(
-        "Synthesizing: seed={}, steps={}, text_len={}, guidance={:.1f}, "
+        "[{}] Synthesizing: seed={}, steps={}, text_len={}, guidance={:.1f}, "
         "speaker_scale={:.1f}, ode={}, lang={}",
+        fid,
         seed,
         req.num_steps,
         len(req.text),
@@ -432,7 +445,8 @@ def synthesize(req: SynthesisRequest) -> SynthesisResponse:
 
         rtf = result["rtf"]
         logger.info(
-            "Synthesis complete: {:.1f} s wall-clock, rtf={}",
+            "[{}] Synthesis complete: {:.1f} s wall-clock, rtf={}",
+            fid,
             result["time_used"],
             f"{rtf:.3f}" if isinstance(rtf, (int, float)) and math.isfinite(rtf) else "n/a",
         )
@@ -441,15 +455,15 @@ def synthesize(req: SynthesisRequest) -> SynthesisResponse:
             audio_base64=audio_b64,
             sample_rate=result["sample_rate"],
             seed=seed,
-            fid=result["fid"],
+            fid=fid,
             time_used=result["time_used"],
             rtf=result["rtf"],
             num_steps=req.num_steps,
         )
 
     except Exception as exc:
-        logger.error("Synthesis failed: {}", exc, exc_info=True)
-        raise HTTPException(status_code=500, detail=str(exc))
+        logger.error("[{}] Synthesis failed: {}", fid, exc, exc_info=True)
+        raise HTTPException(status_code=500, detail=f"{exc} [fid {fid}]")
     finally:
         # Clean up the temporary prompt audio file.
         cleanup_temp(prompt_audio_path)

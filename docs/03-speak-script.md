@@ -204,9 +204,10 @@ continue.
 Note that `--output-file` is an implied "silent" option - the script EITHER
 saves the returned audio to a file OR outputs it to `aplay`, never both.
 
-All `tts-serve` implementation scripts return `seed`, `time_used`, and `rtf`. These should
-be logged regardless of the output destination of the audio. Log this before attempting
-to play/save the audio! Otherwise, it may get skipped if audio output or save fails.
+All `tts-serve` implementation scripts return `fid`, `seed`, `time_used`, and `rtf`. These
+should be logged regardless of the output destination of the audio. Log this before
+attempting to play/save the audio! Otherwise, it may get skipped if audio output or save
+fails.
 
 The stats should be logged in a human-readable block: a `Generation stats:` header line,
 followed by one indented line per stat. `time_used` and `rtf` are rounded to two decimal
@@ -216,10 +217,24 @@ run after a successful synthesis. For example:
 
 ```
 Generation stats:
+  fid: 9f3c1a2e-1d2b-4c3f-8a77-0e5f1c2b3a4d
   seed: 42
   time_used: 3.69s
   rtf: 0.12
 ```
+
+The `fid` line comes first and the id is printed **in full** — never abbreviated, never
+quoted. It is the one value in this block the user copies *somewhere else*: servers mint it
+when the request arrives, so it prefixes every line that request wrote in the server's log
+and closes the `detail` of any 500 it caused ([docs/01 D10](01-server-generification.md)).
+`grep 9f3c1a2e server.log` therefore returns exactly this request's block, on any engine —
+which is the whole point of showing a 36-character UUID to a human. A server old enough not
+to send a `fid` renders `fid: null`; the line is never dropped, so scripts scraping the
+block see a stable shape.
+
+On the error path no extra work is needed: a failed `POST /synthesize` prints the server's
+body, and that body's `detail` already ends with `[fid ...]`. (422s carry no id — a rejected
+body never reached the handler that would have minted one.)
 
 ## Logging
 

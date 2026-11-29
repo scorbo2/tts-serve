@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import math
+import uuid
 
 # The tts-serve release version: the one constant every /health endpoint
 # reports and every FastAPI app metadata carries (the old per-server
@@ -34,6 +35,26 @@ SCHEMA_VERSION = 2
 # simply omit the field. Clients must therefore only send it when the
 # capabilities document advertises it.
 CORE_FIELDS = frozenset({"text", "audio_base64", "reference_text", "language", "seed"})
+
+
+def new_request_id() -> str:
+    """Mint the per-request correlation id (the ``fid`` in the response).
+
+    Call this at *request entry* — first line of the endpoint handler — not
+    while building the response (issue #82).  An id that comes into existence
+    after the audio has been encoded cannot label the ``Synthesizing:`` line
+    above it, so a server serving four concurrent clients had four unlabeled
+    log blocks (FastAPI runs these sync handlers on a threadpool, so they
+    interleave) and no way to tell a client whose request its 500 was.
+
+    One id then serves all three jobs: it prefixes every log line the request
+    writes, it is the ``fid`` in the response body, and it closes the detail
+    of any 500 this handler raises.  In the log it is the *first* thing in the
+    message — ``logger.info("[{}] Synthesizing: ...", fid, ...)`` — because a
+    prefix is what a grep for one client's fid matches; the cross-server
+    contract test pins that spelling for every server.
+    """
+    return str(uuid.uuid4())
 
 
 def decode_base64(data: str) -> bytes:

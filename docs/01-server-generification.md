@@ -20,6 +20,7 @@ Clients: `speak.py` example command-line script (bundled in this repo), `TalkWit
 | D7 | **Shared package `tts-engine-common`** (pure fastapi + pydantic, no torch) installed into all four servers. | Kills the copy-paste divergence that produced the OmniVoice-paste bugs. One version, independently testable. |
 | D8 *(amended 2026-11-14)* | **Device-string grammar is shared; device probing is not.** `tts_engine_common.devices.parse_device()` validates `<family>` / `<family>:<index>` at import time; the `torch.cuda` availability/ordinal check stays in each server and runs at model-load time. | Twelve servers hand-rolled the same grammar three different ways, and none checked that an accepted `cuda:<index>` exists — a typo or an out-of-range GPU index bought a multi-GB checkpoint download before a C++ assert. Grammar needs no torch (D7); probing does. §5.1. |
 | D9 *(added 2026-11-28)* | **The output WAV encoder is shared** (`tts_engine_common.audio.numpy_to_wav_bytes`); the engine-specific tensor → numpy hop stays in each server. NumPy/soundfile are imported *inside* the function bodies, so importing the package still needs neither. | Fifteen servers carried fifteen copies of "clip to [-1, 1], hand to soundfile", and exactly one of them had learned that `np.clip(nan)` is still `nan` and that libsndfile writes non-finite floats at digital full scale — so fourteen servers shipped a codec hiccup as full-scale clicks. Same disease as D7/D8: share the mechanism, keep the shape local. §5.2. |
+| D10 *(added 2026-11-28)* | **The `fid` is minted at request entry** (`tts_engine_common.new_request_id()`, first statement of `synthesize()`), prefixes every log line that request writes, and closes every 500 detail it raises. | Fifteen servers minted the id in the `SynthesisResponse(...)` call at the end, so under concurrency the `Synthesizing:` / `Synthesis complete:` blocks were unattributable and a 500 named no request. Minting is the whole fix; the contract test pins the ordering. §5.3. |
 
 ---
 
@@ -65,7 +66,7 @@ The only fields the app may *assume* exist:
 
 *The `language` row above is superseded by [docs/02-language-handling.md](02-language-handling.md): two-letter lowercase codes, null/empty → `en`, the `auto` sentinel where supported, `schema_version` 2.*
 
-Response core (already near-uniform across servers; **freeze it**): `audio_base64`, `sample_rate`, `seed` (echoed), `time_used`, `rtf`, plus engine extras (e.g. `fid`).
+Response core (already near-uniform across servers; **freeze it**): `audio_base64`, `sample_rate`, `seed` (echoed), `time_used`, `rtf`, plus engine extras (`fid` — minted at request entry, see §5.3 — and e.g. `num_steps`, `finished`, `stopped`).
 
 Note the deliberately small core: `language` is *not* core (Chatterbox Turbo/Nano are English-only), `seed` is *not* core (declare it, don't assume it). The app must treat everything beyond `text` as "render if advertised."
 
@@ -495,6 +496,63 @@ server encodes with must *be* the shared function (identity — the same trick t
 `sf.write(...)` its own WAV, and any `*_to_wav_bytes` helper it keeps (dots.tts's
 adapter) must delegate. The encoder's arithmetic is tested where it lives,
 against real NumPy and libsndfile, in `tts-engine-common/tests/test_audio.py`.
+
+### 5.3 Request identity: one `fid` per request, minted at entry (D10)
+
+Every server's response has always carried a `fid`, and every server minted it
+in the `SynthesisResponse(...)` call — after the generation, after both of its
+own log lines. The servers are sync handlers, so FastAPI runs them on a
+threadpool and four clients in flight produce four *unlabelled*
+`Synthesizing:` / `Synthesis complete:` blocks, in an order nobody can
+reconstruct, and a 500 whose traceback the client cannot see names no request
+at all (issue #82).
+
+The id is now minted on the first line of `synthesize()` and used three ways:
+
+```python
+from tts_engine_common import new_request_id
+
+def synthesize(req: SynthesisRequest) -> SynthesisResponse:
+    fid = new_request_id()                     # 1. before anything can log
+    ...
+    logger.info("[{}] Synthesizing: seed={}, text_len={}", fid, seed, len(req.text))
+    ...
+    logger.info("[{}] Synthesis complete: {:.1f} s wall-clock, ...", fid, time_used)
+    return SynthesisResponse(..., fid=fid, ...)          # 2. the client's copy
+    # except Exception as exc:
+    #     logger.error("[{}] Synthesis failed: {}", fid, exc, exc_info=True)
+    #     raise HTTPException(status_code=500, detail=f"{exc} [fid {fid}]")  # 3.
+```
+
+So the id a client holds, the prefix on every line the request wrote, and the
+suffix of any 500 it caused are one string: `grep "$(the fid I got back)"
+server.log` returns exactly that request's block, including the engine's own
+warnings if the server threads `fid` into its pre-flight helpers (LuxTTS does).
+
+Boundaries, deliberately:
+
+* **422s carry no fid.** A rejected body never reaches the handler, so there is
+  no request id to name; the redacted error list (§3.4.1) is the correlation
+  there. Same for a 400 raised *before* the mint — which no server does any
+  more, since the mint is the first statement.
+* **The global `Exception` handler carries no fid.** It catches what escapes a
+  handler (`/health`, `/capabilities`, or a bug in the handler's own plumbing),
+  and by then the request's id is out of scope. Every 500 raised *inside*
+  `synthesize()` names one, which is what the contract test checks.
+* **Engines with their own request ids keep them, second.** dots.tts's runtime
+  returns a `fid` in its result dict and Breeze TTS 2 takes a `request_id`; both
+  now receive *ours* (Breeze forwards it as the engine's request id, so the
+  engine's log lines correlate too). An engine id that arrives with the result
+  is exactly the thing that could not label the request that caused it.
+
+Not a `SCHEMA_VERSION` bump: `fid` was already in every response, and only its
+provenance changed (plus an additive suffix on 500 details — no client may
+match an error's text against a template anyway).
+`impl/tests/test_request_id_contract.py` pins the whole thing per server: the
+shared minter is imported by identity, the mint precedes every request-scoped
+log line and the response, every request-scoped line opens with `[<fid>]` and
+passes `fid` first, the response echoes the minted id, `uuid` appears in no
+server module, and every 500 detail names the id.
 
 ### 6.2 Port checklist (repeat per engine: OmniVoice, Qwen3-TTS, dots.tts)
 

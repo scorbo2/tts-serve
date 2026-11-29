@@ -60,7 +60,9 @@ Follow the section layout of `server_chatterbox.py` exactly:
    engine-specific knobs whose defaults mirror the engine's own defaults.
    A core field the engine can't use is **omitted entirely** (Chatterbox has no
    `reference_text`) — never stubbed with a dead `None`.
-5. **`SynthesisResponse(CoreSynthesisResponse)`** — add `fid: str` plus any engine extras you actually report back.
+5. **`SynthesisResponse(CoreSynthesisResponse)`** — add `fid: str` plus any engine extras you
+   actually report back. `fid` is not decoration: it is the id the handler minted on its first
+   line (step 12) — minting a second one in the response is the bug in docs/01 D10 / issue #82.
 6. **`HealthResponse(CoreHealthResponse)`** — subclass the shared /health core
    (`status`, `model`, `device`, and the `version` field carrying the shared
    `RELEASE_VERSION` constant — all imported from `tts_engine_common`) and
@@ -84,6 +86,12 @@ Follow the section layout of `server_chatterbox.py` exactly:
     after the `if _runtime is None:` gate, before a single byte of checkpoint is read.
 11. **Global exception handler** → 500 with a message (copy verbatim).
 12. **Endpoints** — `/` (HTML landing page), `/health`, `/synthesize`:
+    `fid = new_request_id()` as the **first statement** of `synthesize()` (docs/01 D10: every
+    `logger` call the request makes opens with `"[{}] "` and passes `fid` first, the response
+    carries that same `fid`, and every 500 this handler raises ends its `detail` with
+    `f"[fid {fid}]"`; a request-scoped helper outside the handler takes `fid` as a parameter
+    rather than logging anonymously — LuxTTS's two guards are the model. Do **not** `import
+    uuid` in a server: `test_request_id_contract.py` fails the module that does) →
     `decode_base64` → `_check_reference_audio` (header-only `sf.info`, 400s) → seed resolution →
     timed `generate()` under the lock → `compute_rtf` →
     `numpy_to_wav_bytes(audio_array, sample_rate)` from `tts_engine_common` (D9: it sanitises
@@ -252,14 +260,19 @@ Copy `test_server_chatterbox.py`'s structure:
    glob test). It asserts the encoder you call *is* `tts_engine_common.audio.numpy_to_wav_bytes`
    and that the server never writes its own WAV, so a pasted `_numpy_to_wav_bytes` copy —
    fifteen of which used to disagree about NaN — fails here.
-8. Regenerate and review: `python impl/tests/update_snapshots.py`, then
+8. `impl/tests/test_request_id_contract.py` — add `server_<name>` to `SERVER_MODULES` (same
+   glob test). It asserts you mint with `tts_engine_common.new_request_id` **before** the
+   handler's first log line, label every request-scoped log line with `[<fid>]`, echo that id
+   in the response, and name it in every 500 detail — so minting the `fid` at the end (the
+   old fifteen-server shape) fails here.
+9. Regenerate and review: `python impl/tests/update_snapshots.py`, then
    `git diff impl/tests/snapshots/`. Never hand-edit a snapshot — capabilities are derived
    from the Pydantic model (D4).
-9. Add `impl/server_<name>.md` with engine notes and installation/run instructions.
-   Follow the pattern of other server-specific markdown files in `impl`. If Phase 6 adds an
-   env, include an "Alternative: from a local <Engine> git checkout (uv)" section after the
-   pip recipe (model: `impl/server_chatterbox.md`).
-10. Docs: add link to engine-specific doc to `impl/README.md` and the root `README.md` Engines list.
+10. Add `impl/server_<name>.md` with engine notes and installation/run instructions.
+    Follow the pattern of other server-specific markdown files in `impl`. If Phase 6 adds an
+    env, include an "Alternative: from a local <Engine> git checkout (uv)" section after the
+    pip recipe (model: `impl/server_chatterbox.md`).
+11. Docs: add link to engine-specific doc to `impl/README.md` and the root `README.md` Engines list.
    Update `AGENTS.md` which tracks a list and a count of supported engines - add known quirks
    for the new engine if relevant. Use the existing engine entries as a guide; keep it brief.
 

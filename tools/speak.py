@@ -592,19 +592,32 @@ def _format_stats(response: dict) -> str:
     integer and is shown whole rather than as 7.00 — the one-line
     "seed=7 time_used=1.5s rtf=0.3" form this replaces was
     machine-readable at best, which is precisely the point.
+
+    The `fid` leads the block and is printed in full, because it is the one
+    value here a user copies *somewhere else*: it prefixes every line that
+    request wrote in the server's log, and it closes the detail of any 500 it
+    caused (docs/01 D10).  Abbreviating it would defeat the only reason to
+    print it, and a truncated id cannot be grepped for.  A server that does
+    not send one (anything predating that decision) shows `null`.
     """
     return "\n".join(
         (
             "Generation stats:",
-            f"  seed: {_format_seed(response.get('seed'))}",
+            f"  fid: {_format_exact(response.get('fid'))}",
+            f"  seed: {_format_exact(response.get('seed'))}",
             f"  time_used: {_format_stat_value(response.get('time_used'), unit='s')}",
             f"  rtf: {_format_stat_value(response.get('rtf'))}",
         )
     )
 
 
-def _format_seed(value: object) -> str:
-    """Render the seed whole ('null' when the response omits it)."""
+def _format_exact(value: object) -> str:
+    """Render a value that must survive the trip verbatim ('null' when absent).
+
+    Shared by the two stats that get copied out rather than read for their
+    magnitude — the `fid` you grep a server log with, and the seed you re-send
+    to get the same audio again.  Neither is a number to round.
+    """
     return "null" if value is None else str(value)
 
 

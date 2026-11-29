@@ -104,7 +104,6 @@ import os
 import random
 import threading
 import time
-import uuid
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import Any, Literal, NamedTuple
@@ -145,6 +144,7 @@ from tts_engine_common import (
     capabilities_endpoint,
     compute_rtf,
     decode_base64,
+    new_request_id,
     normalize_language,
     numpy_to_wav_bytes,
     parse_device,
@@ -434,7 +434,11 @@ class SynthesisRequest(BaseModel):
 class SynthesisResponse(CoreSynthesisResponse):
     """The synthesis result (core fields from tts_engine_common, plus extras)."""
 
-    fid: str = Field(..., description="Request ID (internal).")
+    fid: str = Field(
+        ...,
+        description="Per-request id; prefixes this request's server log "
+        "lines and closes the detail of any 500 it raises.",
+    )
     finished: bool = Field(
         ...,
         description=(
@@ -728,16 +732,21 @@ def synthesize(req: SynthesisRequest) -> SynthesisResponse:
     The full parameter list is documented at GET /capabilities; the request
     schema mirrors it exactly (same model, no drift).
     """
+    # Minted at entry, not at response time (issue #82): every log line this
+    # request writes is labelled with it, and a 500 can name it.
+    fid = new_request_id()
+
     runtime = _get_runtime()
 
     # Resolve randomised parameters.
     seed = req.seed if req.seed is not None else random.randint(SEED_MIN, SEED_MAX)
 
     logger.info(
-        "Synthesizing: seed={}, text_len={}, mode={}, temperature={:.2f}, "
+        "[{}] Synthesizing: seed={}, text_len={}, mode={}, temperature={:.2f}, "
         "top_p={:.2f}, top_k={}, greedy={}, requested budget={} (retry {}); "
         "the effective ceiling depends on the prompt and is logged below, "
         "lang={} (not forwarded)",
+        fid,
         seed,
         len(req.text),
         "cloning" if req.audio_base64 else "default-voice",
@@ -813,8 +822,9 @@ def synthesize(req: SynthesisRequest) -> SynthesisResponse:
                 )
             if budget < req.max_new_tokens:
                 logger.info(
-                    "Prompt leaves {} positions over, so the requested {}-frame "
+                    "[{}] Prompt leaves {} positions over, so the requested {}-frame "
                     "budget is clamped to {}; the retry ceiling is {}.",
+                    fid,
                     free_positions,
                     req.max_new_tokens,
                     budget,
@@ -834,8 +844,9 @@ def synthesize(req: SynthesisRequest) -> SynthesisResponse:
                 # retry with a larger budget, exactly as the engine CLI does --
                 # the retry's output replaces the truncated first pass.
                 logger.warning(
-                    "Generation hit its {} frame budget without an end-of-speech "
+                    "[{}] Generation hit its {} frame budget without an end-of-speech "
                     "token; retrying with {}.",
+                    fid,
                     budget,
                     retry_budget,
                 )
@@ -846,10 +857,11 @@ def synthesize(req: SynthesisRequest) -> SynthesisResponse:
                 # second pass cannot add a frame -- it would only re-roll the
                 # same length and double the client's wait.
                 logger.info(
-                    "Generation ended without an end-of-speech token but the "
+                    "[{}] Generation ended without an end-of-speech token but the "
                     "{}-position prompt leaves only {} frames: retry skipped "
                     "(both budgets clamp to {}). Raise max_new_tokens only by "
                     "shortening the text or the clip.",
+                    fid,
                     prompt.total,
                     free_positions,
                     budget,
@@ -871,13 +883,15 @@ def synthesize(req: SynthesisRequest) -> SynthesisResponse:
         audio_duration = len(audio_array) / sample_rate if sample_rate else 0.0
         if audio_duration == 0.0:
             logger.warning(
-                "Synthesis produced no audio frames (finished={}); returning "
+                "[{}] Synthesis produced no audio frames (finished={}); returning "
                 "silence.",
+                fid,
                 bool(result.finished[0]),
             )
         logger.info(
-            "Synthesis complete: {:.1f} s wall-clock, {:.1f} s audio, "
+            "[{}] Synthesis complete: {:.1f} s wall-clock, {:.1f} s audio, "
             "RTF={}, frames={}, finished={}",
+            fid,
             time_used,
             audio_duration,
             f"{rtf:.3f}" if rtf is not None else "n/a",
@@ -889,7 +903,7 @@ def synthesize(req: SynthesisRequest) -> SynthesisResponse:
             audio_base64=audio_b64,
             sample_rate=sample_rate,
             seed=seed,
-            fid=str(uuid.uuid4()),
+            fid=fid,
             time_used=time_used,
             rtf=rtf,
             finished=bool(result.finished[0]),
@@ -899,8 +913,8 @@ def synthesize(req: SynthesisRequest) -> SynthesisResponse:
     except HTTPException:
         raise
     except Exception as exc:
-        logger.error("Synthesis failed: {}", exc, exc_info=True)
-        raise HTTPException(status_code=500, detail=str(exc))
+        logger.error("[{}] Synthesis failed: {}", fid, exc, exc_info=True)
+        raise HTTPException(status_code=500, detail=f"{exc} [fid {fid}]")
 
 
 # ---------------------------------------------------------------------------

@@ -102,7 +102,6 @@ import os
 import random
 import threading
 import time
-import uuid
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import Literal
@@ -127,6 +126,7 @@ from tts_engine_common import (
     cleanup_temp,
     compute_rtf,
     decode_base64,
+    new_request_id,
     normalize_language,
     numpy_to_wav_bytes,
     parse_device,
@@ -347,7 +347,11 @@ class SynthesisRequest(BaseModel):
 class SynthesisResponse(CoreSynthesisResponse):
     """The synthesis result (core fields from tts_engine_common, plus fid)."""
 
-    fid: str = Field(..., description="Request ID (internal).")
+    fid: str = Field(
+        ...,
+        description="Per-request id; prefixes this request's server log "
+        "lines and closes the detail of any 500 it raises.",
+    )
 
 
 class HealthResponse(CoreHealthResponse):
@@ -557,15 +561,20 @@ def synthesize(req: SynthesisRequest) -> SynthesisResponse:
     The full parameter list is documented at GET /capabilities; the request
     schema mirrors it exactly (same model, no drift).
     """
+    # Minted at entry, not at response time (issue #82): every log line this
+    # request writes is labelled with it, and a 500 can name it.
+    fid = new_request_id()
+
     runtime = _get_runtime()
 
     # Resolve randomised seed.
     seed = req.seed if req.seed is not None else random.randint(SEED_MIN, SEED_MAX)
 
     logger.info(
-        "Synthesizing: seed={}, text_len={}, steps={}, guidance={:.1f}, "
+        "[{}] Synthesizing: seed={}, text_len={}, steps={}, guidance={:.1f}, "
         "t_shift={:.2f}, speed={:.2f}, smooth={}, prompt_dur={:.0f}s, "
         "prompt_rms={:.3f}, lang={} (not forwarded)",
+        fid,
         seed,
         len(req.text),
         req.num_steps,
@@ -604,7 +613,7 @@ def synthesize(req: SynthesisRequest) -> SynthesisResponse:
             # vocoder aborts in its first Conv1d — a bare 500 no client can
             # act on.  Inside the lock: the engine tokenizer normalizes text
             # through a shared, stateful inflect engine.
-            _check_text_is_speakable(runtime, req.text)
+            _check_text_is_speakable(fid, runtime, req.text)
             encoded_prompt = runtime.model.encode_prompt(
                 prompt_audio_path,
                 duration=req.prompt_duration,
@@ -613,7 +622,9 @@ def synthesize(req: SynthesisRequest) -> SynthesisResponse:
             # Same failure class, one step later: if Whisper found no "en"/"zh"
             # speech in the clip's transcribable window, the prompt token count
             # is 0 and the duration prediction divides by it.
-            _check_reference_was_transcribed(encoded_prompt, req.prompt_duration)
+            _check_reference_was_transcribed(
+                fid, encoded_prompt, req.prompt_duration
+            )
             # The engine's `language` value is not forwarded: it has no
             # language parameter (docs/02 no-support case).
             wav = runtime.model.generate_speech(
@@ -640,7 +651,8 @@ def synthesize(req: SynthesisRequest) -> SynthesisResponse:
 
         audio_duration = len(audio_array) / sample_rate if sample_rate else 0.0
         logger.info(
-            "Synthesis complete: {:.1f} s wall-clock, {:.1f} s audio, RTF={}",
+            "[{}] Synthesis complete: {:.1f} s wall-clock, {:.1f} s audio, RTF={}",
+            fid,
             time_used,
             audio_duration,
             f"{rtf:.3f}" if rtf is not None else "n/a",
@@ -650,7 +662,7 @@ def synthesize(req: SynthesisRequest) -> SynthesisResponse:
             audio_base64=audio_b64,
             sample_rate=sample_rate,
             seed=seed,
-            fid=str(uuid.uuid4()),
+            fid=fid,
             time_used=time_used,
             rtf=rtf,
         )
@@ -658,8 +670,8 @@ def synthesize(req: SynthesisRequest) -> SynthesisResponse:
     except HTTPException:
         raise
     except Exception as exc:
-        logger.error("Synthesis failed: {}", exc, exc_info=True)
-        raise HTTPException(status_code=500, detail=str(exc))
+        logger.error("[{}] Synthesis failed: {}", fid, exc, exc_info=True)
+        raise HTTPException(status_code=500, detail=f"{exc} [fid {fid}]")
     finally:
         # Clean up the temporary reference audio file.
         cleanup_temp(prompt_audio_path)
@@ -681,7 +693,7 @@ def seed_everything(seed: int) -> None:
         torch.cuda.manual_seed_all(seed)
 
 
-def _check_text_is_speakable(runtime: LuxTTSRuntime, text: str) -> None:
+def _check_text_is_speakable(fid: str, runtime: LuxTTSRuntime, text: str) -> None:
     """Reject text the engine's own tokenizer turns into nothing.
 
     ``EmiliaTokenizer.get_segment`` (``zipvoice/tokenizer/tokenizer.py``)
@@ -713,6 +725,10 @@ def _check_text_is_speakable(runtime: LuxTTSRuntime, text: str) -> None:
     the same input, so the 422 is the better answer, but the logged token count
     plus the ``Tokenization of ... failed`` warning the engine emits are what
     tell the two cases apart.
+
+    ``fid`` is threaded in for one reason: these two warnings are the only
+    request-scoped log lines this server writes outside the handler, and an
+    unlabeled warning among four concurrent requests identifies none of them.
     """
     try:
         token_ids = runtime.model.tokenizer.texts_to_token_ids([text])
@@ -721,7 +737,8 @@ def _check_text_is_speakable(runtime: LuxTTSRuntime, text: str) -> None:
         token_count = sum(len(ids) for ids in token_ids)
     except Exception as exc:  # pre-flight, not the engine call
         logger.warning(
-            "Tokenizer pre-flight failed ({}); letting the engine handle the text",
+            "[{}] Tokenizer pre-flight failed ({}); letting the engine handle the text",
+            fid,
             exc,
         )
         return
@@ -730,7 +747,8 @@ def _check_text_is_speakable(runtime: LuxTTSRuntime, text: str) -> None:
         return
 
     logger.warning(
-        "Text tokenizes to nothing (text_len={}, tokens=0): {!r}",
+        "[{}] Text tokenizes to nothing (text_len={}, tokens=0): {!r}",
+        fid,
         len(text),
         text[:REJECTED_TEXT_PREVIEW_CHARS],
     )
@@ -747,7 +765,7 @@ def _check_text_is_speakable(runtime: LuxTTSRuntime, text: str) -> None:
 
 
 def _check_reference_was_transcribed(
-    encoded_prompt: object, prompt_duration: float
+    fid: str, encoded_prompt: object, prompt_duration: float
 ) -> None:
     """Reject a reference clip whose transcribable window holds no speech.
 
@@ -771,6 +789,9 @@ def _check_reference_was_transcribed(
     Fail-open like the text pre-flight: every other entry of the encode dict
     is a tensor, so an engine change that makes ``prompt_tokens`` one too must
     not turn a valid request into a 500 through this guard.
+
+    Like the text pre-flight, this one takes the request's ``fid`` so its
+    warning names the request that provoked it.
     """
     try:
         prompt_tokens = (
@@ -783,7 +804,8 @@ def _check_reference_was_transcribed(
         )
     except Exception as exc:  # pre-flight, not the engine call
         logger.warning(
-            "Prompt-token pre-flight failed ({}); letting the engine proceed",
+            "[{}] Prompt-token pre-flight failed ({}); letting the engine proceed",
+            fid,
             exc,
         )
         return

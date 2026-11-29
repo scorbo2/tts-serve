@@ -15,6 +15,7 @@ from .core import (
     SCHEMA_VERSION,
     compute_rtf,
     decode_base64,
+    new_request_id,
 )
 from .derive import DerivationError, build_capabilities, spec_from_schema
 from .devices import (
@@ -86,6 +87,7 @@ __all__ = [
     "decode_base64",
     "is_bulk_field",
     "is_language_code",
+    "new_request_id",
     "normalize_language",
     "numpy_to_wav_bytes",
     "parse_device",
