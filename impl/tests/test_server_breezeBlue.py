@@ -366,7 +366,7 @@ def _install_fake_streaming(monkeypatch, audio):
     monkeypatch.setattr(srv, "prepare_inputs", _prepare_inputs)
     # The stub numpy/soundfile refuse clip()/write() by design; stand in
     # for the WAV encoder (real synthesis needs the model + GPU).
-    monkeypatch.setattr(srv, "_numpy_to_wav_bytes", lambda arr, sr: b"RIFFfake")
+    monkeypatch.setattr(srv, "numpy_to_wav_bytes", lambda arr, sr: b"RIFFfake")
     return types.SimpleNamespace(streaming=streaming, captured=captured)
 
 

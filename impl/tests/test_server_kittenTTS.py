@@ -406,7 +406,7 @@ def fake_model(monkeypatch):
         ),
     )
     monkeypatch.setattr(srv.np, "asarray", lambda obj, dtype=None: _ArrayShim(obj))
-    monkeypatch.setattr(srv, "_numpy_to_wav_bytes", lambda arr, sr: b"RIFFfake")
+    monkeypatch.setattr(srv, "numpy_to_wav_bytes", lambda arr, sr: b"RIFFfake")
     return model
 
 

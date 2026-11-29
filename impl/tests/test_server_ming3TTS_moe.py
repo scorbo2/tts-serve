@@ -292,7 +292,7 @@ def fake_model(monkeypatch):
             model=model, sample_rate=srv.SAMPLE_RATE, device=srv.DEVICE
         ),
     )
-    monkeypatch.setattr(srv, "_numpy_to_wav_bytes", lambda arr, sr: b"RIFFfake")
+    monkeypatch.setattr(srv, "numpy_to_wav_bytes", lambda arr, sr: b"RIFFfake")
     return model
 
 
@@ -443,7 +443,7 @@ def test_synthesize_reference_temp_file_deleted_even_on_engine_failure(client, m
             device=srv.DEVICE,
         ),
     )
-    monkeypatch.setattr(srv, "_numpy_to_wav_bytes", lambda arr, sr: b"RIFFfake")
+    monkeypatch.setattr(srv, "numpy_to_wav_bytes", lambda arr, sr: b"RIFFfake")
     response = _post(client, _valid_payload())
     assert response.status_code == 500
     assert len(staged) == 1

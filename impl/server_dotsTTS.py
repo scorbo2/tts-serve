@@ -65,6 +65,7 @@ from tts_engine_common import (
     cleanup_temp,
     decode_base64,
     normalize_language,
+    numpy_to_wav_bytes,
     temp_audio_dir,
     validate_language_code,
     write_temp_audio,
@@ -492,18 +493,14 @@ def _check_reference_audio(raw_bytes: bytes) -> None:
 
 
 def _tensor_to_wav_bytes(audio_tensor: torch.Tensor, sample_rate: int) -> bytes:
-    """Convert the runtime's (1, T) float tensor to WAV-encoded bytes (PCM_16)."""
-    buffer = io.BytesIO()
-    # Clip to [-1, 1]: the PCM_16 conversion wraps out-of-range floats instead
-    # of clamping them, which would produce crackling artifacts.
-    sf.write(
-        buffer,
-        torch.clip(audio_tensor.float().cpu().squeeze(), -1.0, 1.0).numpy(),
-        sample_rate,
-        format="WAV",
-        subtype="PCM_16",
-    )
-    return buffer.getvalue()
+    """Hand the runtime's (1, T) float tensor to the shared PCM_16 encoder.
+
+    Only the tensor -> numpy hop lives here (the tensor is on the compute
+    device and torch is not welcome in tts-engine-common).  The sanitising
+    lives with the shared encoder: NaN and inf sail straight through
+    torch.clip too, and libsndfile writes them at digital full scale.
+    """
+    return numpy_to_wav_bytes(audio_tensor.float().cpu().squeeze().numpy(), sample_rate)
 
 
 # ---------------------------------------------------------------------------

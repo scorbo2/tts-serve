@@ -19,6 +19,7 @@ Clients: `speak.py` example command-line script (bundled in this repo), `TalkWit
 | D6 | **Client renders engine-specific options generically from metadata** (number→slider, enum→select, …). Zero per-engine UI code. | This is the actual fix for "impossible to slot unique features into the UI." |
 | D7 | **Shared package `tts-engine-common`** (pure fastapi + pydantic, no torch) installed into all four servers. | Kills the copy-paste divergence that produced the OmniVoice-paste bugs. One version, independently testable. |
 | D8 *(amended 2026-11-14)* | **Device-string grammar is shared; device probing is not.** `tts_engine_common.devices.parse_device()` validates `<family>` / `<family>:<index>` at import time; the `torch.cuda` availability/ordinal check stays in each server and runs at model-load time. | Twelve servers hand-rolled the same grammar three different ways, and none checked that an accepted `cuda:<index>` exists — a typo or an out-of-range GPU index bought a multi-GB checkpoint download before a C++ assert. Grammar needs no torch (D7); probing does. §5.1. |
+| D9 *(added 2026-11-28)* | **The output WAV encoder is shared** (`tts_engine_common.audio.numpy_to_wav_bytes`); the engine-specific tensor → numpy hop stays in each server. NumPy/soundfile are imported *inside* the function bodies, so importing the package still needs neither. | Fifteen servers carried fifteen copies of "clip to [-1, 1], hand to soundfile", and exactly one of them had learned that `np.clip(nan)` is still `nan` and that libsndfile writes non-finite floats at digital full scale — so fourteen servers shipped a codec hiccup as full-scale clicks. Same disease as D7/D8: share the mechanism, keep the shape local. §5.2. |
 
 ---
 
@@ -440,6 +441,60 @@ answering. The probe runs at model-load: the pinned test env (`_bootstrap.py`
 pins `*_DEVICE=cuda` against a stub torch that reports no GPU) still gets a 200
 from `/capabilities`. Both happen **before** the checkpoint load — that is the
 whole point.
+
+### 5.2 Output encoding: one WAV encoder, fifteen servers (D9)
+
+Every server ends `/synthesize` the same way: turn the engine's float waveform
+into 16-bit PCM WAV bytes and base64 them. That was copy-pasted fifteen times,
+and the copies had already drifted — twelve were identical, IndexTTS's did not
+clamp at all (it clamped upstream instead), and only Audio8 had been measured.
+
+The measurement is the reason for the hoist. A clip is **not** a sanitise:
+
+```python
+np.clip(np.array([float("nan"), float("inf"), 1.5]), -1.0, 1.0)
+# array([nan, inf, 1.0])   <- the NaN and the infinity sailed straight through
+```
+
+and libsndfile writes non-finite floats at digital full scale (measured on a GPU
+box: `nan → -32768`, `+inf → +32767`). One NaN from a decoder therefore reached
+the client as a pair of maximum-volume clicks — and on fourteen of the fifteen
+servers, the `np.clip` in the encoder looked like a guard while doing nothing.
+
+The mechanism now lives once in `tts_engine_common.audio`:
+
+```python
+# tts_engine_common.audio  (imported by every server)
+def sanitize_audio_samples(samples):      # NaN -> silence, ±inf -> ±1, then clamp
+def numpy_to_wav_bytes(audio_array, sample_rate) -> bytes:   # sanitize + PCM_16 WAV
+```
+
+and each server keeps only the part that needs its engine's libraries:
+
+```python
+# the ordinary case: the engine already handed back a numpy array
+audio_bytes = numpy_to_wav_bytes(audio_array, sample_rate)
+
+# dots.tts keeps a one-line adapter, because torch is not welcome in this package
+def _tensor_to_wav_bytes(audio_tensor: torch.Tensor, sample_rate: int) -> bytes:
+    return numpy_to_wav_bytes(audio_tensor.float().cpu().squeeze().numpy(), sample_rate)
+```
+
+**How this squares with D7 ("no engine deps, installs light").** It does not
+argue with it, it routes around it: `audio.py` imports NumPy and soundfile
+*inside* the function bodies, so `import tts_engine_common` still works on a
+box with neither installed — only a server that is answering a real synthesis
+request needs them (every server installs soundfile already; NumPy arrives with
+torch). `pyproject.toml` declares them as the optional `audio` extra so the
+relationship is honest, and `tts-engine-common/tests/test_audio.py` probes the
+claim in a subprocess with both libraries blocked.
+
+`impl/tests/test_audio_contract.py` keeps all fifteen servers wired: the name a
+server encodes with must *be* the shared function (identity — the same trick the
+422 handler uses, see §3.4.1), the server must actually call it, no server may
+`sf.write(...)` its own WAV, and any `*_to_wav_bytes` helper it keeps (dots.tts's
+adapter) must delegate. The encoder's arithmetic is tested where it lives,
+against real NumPy and libsndfile, in `tts-engine-common/tests/test_audio.py`.
 
 ### 6.2 Port checklist (repeat per engine: OmniVoice, Qwen3-TTS, dots.tts)
 

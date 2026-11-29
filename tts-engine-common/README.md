@@ -32,6 +32,8 @@ a field's `name` or `type`) are rejected at import time.
 | `Capabilities` / `ParamSpec` / `ReferenceAudioSpec` | The document models (all `extra="forbid"`). |
 | `decode_base64(data) -> bytes` | Strict base64 decode (`validate=True`); `ValueError` on malformed input. |
 | `compute_rtf(time_used_s, num_samples, sample_rate) -> float \| None` | Real-time factor; `None` when the duration is zero or the result non-finite. |
+| `numpy_to_wav_bytes(audio_array, sample_rate) -> bytes` | The output encoder every server calls: sanitise, then 16-bit PCM WAV. **Do not write a WAV in a server** (see [Audio output](#audio-output-one-encoder-for-fifteen-servers)). |
+| `sanitize_audio_samples(samples) -> ndarray` | The arithmetic above the encoder: NaN → silence, ±inf → ±`FULL_SCALE`, then clamp to ±1.0. |
 | `temp_audio_dir(name) -> Path` | Per-server staging directory under the system temp dir (created). Respects `$TMPDIR`. |
 | `stage_audio(raw_bytes, directory) -> str` | Content-addressed (SHA-256) staging, written atomically, file **kept**. For engines that cache conditioning per path (repeat requests with the same clip reuse the file). |
 | `write_temp_audio(raw_bytes, directory) -> str` / `cleanup_temp(path)` | One-shot UUID-named staging + best-effort removal. For engines that read the prompt once and do not cache by path. |
@@ -151,6 +153,63 @@ The rules, in order:
 
 Nothing else is hidden. A 422 that names nothing is how a client ends up guessing
 at the schema instead of reading `/capabilities`.
+
+## Audio output: one encoder for fifteen servers
+
+Every server ends `/synthesize` the same way, and for a long time every server
+did it with its own copy-pasted helper:
+
+```python
+sf.write(buffer, np.clip(audio_array, -1.0, 1.0), sample_rate,
+         format="WAV", subtype="PCM_16")
+```
+
+Twelve copies were byte-identical, one did not clamp at all, and exactly one had
+been measured. The measurement is the problem: **a clip is not a sanitise.**
+
+```python
+np.clip(np.array([float("nan"), float("inf"), 1.5]), -1.0, 1.0)
+# array([nan, inf, 1.0])      <- the NaN and the infinity sailed straight through
+```
+
+libsndfile then writes non-finite floats at digital full scale — measured on a
+GPU box: `nan → -32768`, `+inf → +32767`. So one NaN from a codec shipped to the
+client as a pair of maximum-volume clicks, and the `np.clip` in the encoder
+looked exactly like a guard while doing nothing.
+
+The shared encoder does the two steps in the order that works:
+
+```python
+from tts_engine_common import numpy_to_wav_bytes
+
+audio_bytes = numpy_to_wav_bytes(audio_array, sample_rate)   # NaN -> silence,
+audio_b64 = base64.b64encode(audio_bytes).decode("ascii")    # ±inf -> ±1, clamp
+```
+
+A server keeps only the part that needs its engine's libraries — the hop from
+whatever the model returned to a 1-D float numpy array:
+
+```python
+# dots.tts: the runtime hands back a CUDA tensor, and torch stays out of this package
+def _tensor_to_wav_bytes(audio_tensor: torch.Tensor, sample_rate: int) -> bytes:
+    return numpy_to_wav_bytes(audio_tensor.float().cpu().squeeze().numpy(), sample_rate)
+```
+
+**Gotchas**
+
+- The order matters. `np.nan_to_num` runs *before* `np.clip`; swapping them
+  reintroduces the bug (the tests in `tests/test_audio.py` pin it by reading the
+  NaN sample back out of the encoded WAV).
+- Infinity becomes full scale, not silence — that is Audio8's original, measured
+  behaviour, kept deliberately. NaN becomes silence, because the loudest sample
+  in a response should never be a bug.
+- Importing this package never needs NumPy or soundfile: `audio.py` imports both
+  *inside* its function bodies, so a CPU-only dev box can `import
+  tts_engine_common` without them (the optional `audio` extra in
+  `pyproject.toml` lists them honestly). A server that answers a synthesis
+  request needs both — which it already installed for the engine anyway.
+- Multi-channel input is passed through to libsndfile as-is (interleaved or
+  `(frames, channels)`); the sanitise is element-wise, so it is channel-safe.
 
 ## The capabilities document
 

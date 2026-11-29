@@ -9,7 +9,6 @@ arguments, the seed handle, the in-memory reference clip, the bad-case retry)
 and what it refuses before calling (an over-budget prompt).
 """
 
-import os
 import types
 
 import pytest
@@ -117,16 +116,6 @@ def test_root_landing_page(client):
 
 def _post(client, payload):
     return client.post("/synthesize", json=payload)
-
-
-def _stubbed(module) -> bool:
-    """True when the server's `module` is one of tests/stubs' import-only fakes.
-
-    A few paths (real encoding, real decoding) cannot be exercised faithfully
-    by a stand-in, so their tests say so and stand down instead of pretending.
-    """
-    parts = (getattr(module, "__file__", "") or "").split(os.sep)
-    return "stubs" in parts
 
 
 def _valid_payload():
@@ -594,7 +583,7 @@ def fake_engine(monkeypatch):
             engine.wav_calls.append((array, rate))
             return b"wav-bytes"
 
-        monkeypatch.setattr(srv, "_numpy_to_wav_bytes", recordWave)
+        monkeypatch.setattr(srv, "numpy_to_wav_bytes", recordWave)
         return processor, engine
 
     return build
@@ -797,28 +786,11 @@ def test_synthesize_responseCarriesSeedAndSampleRate(client, fake_engine):
     assert wav_rate == srv.SAMPLE_RATE
 
 
-def test_encodeWaveform_outOfRangeSamples_neverShipAsFullScalePcm():
-    # GIVEN a decode that left the sample range: NaN and inf sail straight
-    # through np.clip, and libsndfile writes them as digital full scale
-    # (measured on a GPU box: nan -> -32768, +inf -> +32767).
-    if _stubbed(srv.np) or _stubbed(srv.sf):
-        pytest.skip("the WAV encoder needs real NumPy + libsndfile, not the import-only stubs")
-
-    real_numpy = srv.np
-    samples = real_numpy.array([float("nan"), float("inf"), float("-inf"), 2.0, -3.0, 0.5])
-
-    # WHEN the waveform is encoded,
-    encoded = srv._numpy_to_wav_bytes(samples, srv.SAMPLE_RATE)
-
-    # THEN it reads back finite and in range, with the NaN replaced by silence
-    # rather than the loudest sample the format can hold.
-    import io
-
-    reloaded, rate = srv.sf.read(io.BytesIO(encoded))
-    assert rate == srv.SAMPLE_RATE
-    assert reloaded[0] == pytest.approx(0.0), "NaN must become silence, not full scale"
-    assert all(abs(sample) <= 1.0 for sample in reloaded)
-
+# The encoder's own NaN/out-of-range behaviour is no longer tested here: it is
+# the shared tts_engine_common.audio encoder (issue #80), tested once in
+# tts-engine-common/tests/test_audio.py and wired once per server in
+# impl/tests/test_audio_contract.py.  What stays in this suite is the Audio8
+# promise above -- exactly the generated frames reach it, padding and all.
 
 # ---------------------------------------------------------------------------
 # Prompt-budget pre-flights and the engine failure path

@@ -85,13 +85,17 @@ Follow the section layout of `server_chatterbox.py` exactly:
 11. **Global exception handler** → 500 with a message (copy verbatim).
 12. **Endpoints** — `/` (HTML landing page), `/health`, `/synthesize`:
     `decode_base64` → `_check_reference_audio` (header-only `sf.info`, 400s) → seed resolution →
-    timed `generate()` under the lock → `compute_rtf` → `_numpy_to_wav_bytes` (clips to [-1, 1]) →
-    500 with message on failure.
+    timed `generate()` under the lock → `compute_rtf` →
+    `numpy_to_wav_bytes(audio_array, sample_rate)` from `tts_engine_common` (D9: it sanitises
+    NaN/inf *before* clamping, which a hand-rolled `np.clip` does not) → 500 with message on
+    failure. Convert the engine's output (torch/MLX tensor, int16 buffer) to a 1-D float numpy
+    array first; a one-line `*_to_wav_bytes` adapter is fine as long as it delegates — never
+    call `sf.write` yourself.
  13. **Helpers** — `seed_everything`; staging via `tts_engine_common` if the engine demands a
      file path: `_TEMP_AUDIO_DIR = temp_audio_dir("<slug>_rest_api")`, then `stage_audio()`
      (content-hash name, file *kept* — for engines that cache conditioning by path; deleting
      a shared name races with concurrent requests) or `write_temp_audio()`/`cleanup_temp()`
-     (UUID name, per-request cleanup — for one-shot engines). `_numpy_to_wav_bytes`.
+     (UUID name, per-request cleanup — for one-shot engines). No local WAV encoder: D9.
 14. **`__main__`** — `uvicorn.run(app, host=<NAME>_HOST (default 0.0.0.0), port=<NAME>_PORT (default 7500))`.
     Read them as literal `os.getenv("<NAME>_HOST", "0.0.0.0")` / `os.getenv("<NAME>_PORT", "7500")`:
     `tools/serve.py --host/--port` sets exactly these, and a test greps the script for both names.
@@ -244,14 +248,18 @@ Copy `test_server_chatterbox.py`'s structure:
    glob test). It asserts the server registered `add_validation_error_handler(app)` and
    that no 422 echoes back a `*audio_base64` field the capabilities document advertises —
    so a 422 handler of your own, or none at all, fails here.
-7. Regenerate and review: `python impl/tests/update_snapshots.py`, then
+7. `impl/tests/test_audio_contract.py` — add `server_<name>` to `SERVER_MODULES` (same
+   glob test). It asserts the encoder you call *is* `tts_engine_common.audio.numpy_to_wav_bytes`
+   and that the server never writes its own WAV, so a pasted `_numpy_to_wav_bytes` copy —
+   fifteen of which used to disagree about NaN — fails here.
+8. Regenerate and review: `python impl/tests/update_snapshots.py`, then
    `git diff impl/tests/snapshots/`. Never hand-edit a snapshot — capabilities are derived
    from the Pydantic model (D4).
-8. Add `impl/server_<name>.md` with engine notes and installation/run instructions.
+9. Add `impl/server_<name>.md` with engine notes and installation/run instructions.
    Follow the pattern of other server-specific markdown files in `impl`. If Phase 6 adds an
    env, include an "Alternative: from a local <Engine> git checkout (uv)" section after the
    pip recipe (model: `impl/server_chatterbox.md`).
-9. Docs: add link to engine-specific doc to `impl/README.md` and the root `README.md` Engines list.
+10. Docs: add link to engine-specific doc to `impl/README.md` and the root `README.md` Engines list.
    Update `AGENTS.md` which tracks a list and a count of supported engines - add known quirks
    for the new engine if relevant. Use the existing engine entries as a guide; keep it brief.
 
