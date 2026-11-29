@@ -315,27 +315,67 @@ def test_validate_response_withValidBody_returnsBody():
 
 def test_format_stats_withFullResponse_rendersHeaderAndOneStatPerLine():
     # GIVEN a well-formed synthesis response
-    response = {"audio_base64": "AAAA", "seed": 42, "time_used": 3.689, "rtf": 0.1234}
+    response = {
+        "audio_base64": "AAAA",
+        "fid": "9f3c1a2e-1d2b-4c3f-8a77-0e5f1c2b3a4d",
+        "seed": 42,
+        "time_used": 3.689,
+        "rtf": 0.1234,
+    }
 
     # WHEN formatted for display
-    # THEN each stat gets its own indented line under a header, and the
-    #      continuous values are rounded to two decimal places
+    # THEN each stat gets its own indented line under a header, the fid leads
+    #      (it is the value the user copies out), and the continuous values are
+    #      rounded to two decimal places
     assert speak._format_stats(response) == (
         "Generation stats:\n"
+        "  fid: 9f3c1a2e-1d2b-4c3f-8a77-0e5f1c2b3a4d\n"
         "  seed: 42\n"
         "  time_used: 3.69s\n"
         "  rtf: 0.12"
     )
 
 
+def test_format_stats_fidLine_printsTheResponseIdVerbatim():
+    # GIVEN a server-minted request id (issue #82: it prefixes every line that
+    #      request wrote in the server's log),
+    fid = "9f3c1a2e-1d2b-4c3f-8a77-0e5f1c2b3a4d"
+    response = {"fid": fid, "seed": 1}
+
+    # WHEN formatted,
+    # THEN the id occupies its own line exactly as the server sent it: an
+    #      abbreviated or quoted id cannot be pasted into a grep, which is the
+    #      only reason to print it at all
+    lines = speak._format_stats(response).split("\n")
+    assert next(line for line in lines if line.startswith("  fid:")) == f"  fid: {fid}"
+
+
+def test_format_stats_withServerOmittingFid_rendersNullFidLine():
+    # GIVEN a response from a server predating the request-id contract (no
+    #      `fid` in the body at all),
+    response = {"seed": 7, "time_used": 1.0, "rtf": 0.5}
+
+    # WHEN formatted
+    # THEN the fid line still renders, as null, and the rest is unaffected --
+    #      a missing id must not crash a run that already produced audio
+    assert speak._format_stats(response) == (
+        "Generation stats:\n"
+        "  fid: null\n"
+        "  seed: 7\n"
+        "  time_used: 1.00s\n"
+        "  rtf: 0.50"
+    )
+
+
 def test_format_stats_withWholeSeconds_keepsTwoDecimals():
     # GIVEN a response whose time_used is a whole number of seconds
-    response = {"seed": 7, "time_used": 3.0, "rtf": 0.5}
+    response = {"fid": "aaa", "seed": 7, "time_used": 3.0, "rtf": 0.5}
 
     # WHEN formatted
     # THEN time_used still carries the two-decimal contract (3.00s, not 3s)
     assert speak._format_stats(response) == (
         "Generation stats:\n"
+        "  fid: aaa\n"
         "  seed: 7\n"
         "  time_used: 3.00s\n"
         "  rtf: 0.50"
@@ -345,12 +385,13 @@ def test_format_stats_withWholeSeconds_keepsTwoDecimals():
 def test_format_stats_withNullRtf_rendersNull():
     # GIVEN a response whose rtf is null (the response model allows it:
     #      zero-length audio)
-    response = {"seed": 7, "time_used": 1.0, "rtf": None}
+    response = {"fid": "aaa", "seed": 7, "time_used": 1.0, "rtf": None}
 
     # WHEN formatted
     # THEN rtf is shown as "null" — not "None", not "nulls", not a number
     assert speak._format_stats(response) == (
         "Generation stats:\n"
+        "  fid: aaa\n"
         "  seed: 7\n"
         "  time_used: 1.00s\n"
         "  rtf: null"
@@ -366,6 +407,7 @@ def test_format_stats_withAbsentStats_rendersNullsWithoutRaising():
     #      that already succeeded
     assert speak._format_stats(response) == (
         "Generation stats:\n"
+        "  fid: null\n"
         "  seed: null\n"
         "  time_used: null\n"
         "  rtf: null"
@@ -676,6 +718,7 @@ def _ok_response() -> dict:
     return {
         "audio_base64": base64.b64encode(b"WAVDATA").decode("ascii"),
         "sample_rate": 24000,
+        "fid": "9f3c1a2e-1d2b-4c3f-8a77-0e5f1c2b3a4d",
         "seed": 7,
         "time_used": 1.5,
         "rtf": 0.3,
@@ -729,6 +772,7 @@ def test_main_happyPath_savesFileLogsStatsAndReturnsZero(tmp_path, monkeypatch, 
     # and two-decimal rounding for the continuous values (spec: 'Output')
     assert (
         "Generation stats:\n"
+        "  fid: 9f3c1a2e-1d2b-4c3f-8a77-0e5f1c2b3a4d\n"
         "  seed: 7\n"
         "  time_used: 1.50s\n"
         "  rtf: 0.30\n"
