@@ -6,6 +6,11 @@ Quick stats:
 - **Sample rate**: 24 kHz
 - **Notes**: 
   - reference audio transcript is optional! If omitted, whisper will be used (incurs additional overhead)
+  - references longer than 20 s are trimmed to their largest silence gap, not
+    rejected — the clip you hear conditioned on may be shorter than the clip you
+    sent. Trim deliberately client-side if the tail matters.
+  - the first request that omits `reference_text` pays the Whisper (ASR) model
+    load on top of its own generation time; later ones do not.
 
 ## Installation
 

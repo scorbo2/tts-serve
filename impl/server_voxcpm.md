@@ -29,6 +29,13 @@ Quick stats:
     same seed and inputs give bit-identical audio on CPU; on CUDA the audio is
     near-identical but not bit-identical (residual from non-deterministic GPU
     kernels).
+  - the `seed` in the **response** is the seed the engine actually finished
+    with (`last_successful_seed`), not necessarily the one you sent:
+    `retry_badcase` (default `true`) re-runs a generation whose audio-to-text
+    length ratio looks wrong, and each attempt increments the seed. Echoing the
+    request's seed would be a lie about which run you are hearing; cache by the
+    returned value, not the sent one. Streaming mode disables `retry_badcase`
+    automatically, so there the two always agree.
   - reference clips must be at least 2 s long for stable cloning (checked at
     the request boundary with a 400).
   - synthesis is **serialized** (single shared model): the engine mutates KV
@@ -142,6 +149,15 @@ Valid values: `float32`, `bfloat16`, `float16`. Leave unset in production.
 For cloning modes, provide a clean, roughly 3--10 second clip of the target
 voice (speech, not music). The engine resamples it to 16 kHz internally. Clips
 shorter than 2 s are rejected with a `400` at the request boundary.
+
+### The denoiser is not exposed
+
+The engine's optional ZipEnhancer denoiser is deliberately unreachable from
+this server: `load_denoiser=False` is hard-coded, with no env var and no
+request field. It needs a separate ModelScope download and only helps very
+noisy reference clips, so pre-filtering noisy audio is the client's job.
+Exposing a knob that would fail on a machine without that download is worse
+than not offering one — there is nothing to wire up here.
 
 ### Text normalization
 

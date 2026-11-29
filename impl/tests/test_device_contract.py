@@ -37,7 +37,7 @@ import sys
 
 import pytest
 from _bootstrap import COMMON_SRC, IMPL_DIR, STUBS_DIR
-from helpers import moduleCode
+from helpers import assertRegistryCoversEveryServerScript, moduleCode
 from tts_engine_common.devices import (
     DEVICE_FAMILIES as GRAMMAR_FAMILIES,
     DeviceSpec,
@@ -146,10 +146,8 @@ def _pin_cuda(monkeypatch, server_module, available: bool, count: int) -> None:
 def test_registeredServersCoverEveryImplServerScript():
     # GIVEN the server scripts that actually exist on disk,
     # THEN this contract's registry covers exactly those modules -- an engine
-    # that skips registration fails here even when its own suite passes (the
-    # same trap test_language_contract / test_versioning_contract document).
-    on_disk = sorted(path.stem for path in IMPL_DIR.glob("server_*.py"))
-    assert sorted(module.__name__ for module in SERVER_MODULES) == on_disk
+    # that skips registration fails here even when its own suite passes.
+    assertRegistryCoversEveryServerScript(SERVER_MODULES)
 
 
 # ---------------------------------------------------------------------------
