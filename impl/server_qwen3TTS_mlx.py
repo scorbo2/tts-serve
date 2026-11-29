@@ -73,6 +73,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from tts_engine_common import (
     DEFAULT_LANGUAGE,
     CoreHealthResponse,
+    MAX_AUDIO_B64_CHARS,
     RELEASE_VERSION,
     CoreSynthesisResponse,
     add_validation_error_handler,
@@ -118,8 +119,10 @@ SEED_MAX = 1000
 # near-garbage. Mirrors server_qwen3TTS.py's MIN_REF_DURATION_S.
 MIN_REF_DURATION_S = 2.0
 
-# Sanity valve for the request payload (~5 min of 24 kHz audio).
-MAX_AUDIO_B64_LEN = 10_000_000
+# Sanity valve for the request payload: the fleet's MAX_AUDIO_B64_CHARS (10M
+# base64 chars) decodes to ~7.5 MB, which is ~156 s of 24 kHz 16-bit mono (48
+# kB/s).
+MAX_AUDIO_B64_LEN = MAX_AUDIO_B64_CHARS
 
 # Identical to server_qwen3TTS.py's table: both servers wrap the same
 # Qwen3-TTS Base checkpoint family, and mlx-audio's Qwen3TTS Model.generate()

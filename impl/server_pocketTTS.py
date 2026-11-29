@@ -97,6 +97,7 @@ from tts_engine_common import (
     DEFAULT_LANGUAGE,
     CoreHealthResponse,
     CoreSynthesisResponse,
+    MAX_AUDIO_B64_CHARS,
     RELEASE_VERSION,
     add_validation_error_handler,
     build_capabilities,
@@ -184,10 +185,12 @@ SEED_MAX = 1000
 # than this carries too little speaker information to clone.
 MIN_PROMPT_DURATION_S = 1.0
 
-# Sanity valve for the request payload (~5 min of 24 kHz audio).  Not a model
-# limitation: an over-long clip is legal, the engine simply cuts it -- see the
-# ``truncate=True`` in _voice_state_for(), which is where the window lives.
-MAX_AUDIO_B64_LEN = 10_000_000
+# Sanity valve for the request payload: the fleet's MAX_AUDIO_B64_CHARS (10M
+# base64 chars) decodes to ~7.5 MB, which is ~156 s of 24 kHz 16-bit mono (48
+# kB/s).  Not a model limitation: an over-long clip is legal, the engine
+# simply cuts it -- see the ``truncate=True`` in _voice_state_for(), which is
+# where the window lives.
+MAX_AUDIO_B64_LEN = MAX_AUDIO_B64_CHARS
 
 # Conditioned voice states kept for reuse (LRU).  Encoding a reference clip
 # is the expensive per-request step; repeat requests with the same clip or

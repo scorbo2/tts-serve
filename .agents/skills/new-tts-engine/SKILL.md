@@ -52,7 +52,8 @@ Follow the section layout of `server_chatterbox.py` exactly:
    for enumerated values (model name, cache dirs). The **device** value is *not* parsed
    by hand: it goes through the shared `parse_device()` — see "Device contract" below.
 3. **Constants** — `SEED_MIN`/`SEED_MAX` (all current servers use 1–1000),
-   `MIN_PROMPT_DURATION_S`, `MAX_AUDIO_B64_LEN = 10_000_000`.
+   `MIN_PROMPT_DURATION_S`, and `MAX_AUDIO_B64_LEN = MAX_AUDIO_B64_CHARS` — the last is
+   imported from `tts_engine_common` and aliased, never re-typed as a literal (Phase 5 item 9).
 4. **`SynthesisRequest`** — `model_config = ConfigDict(extra="forbid")` (non-negotiable, D5).
    Core fields first (`text` with a whitespace-rejecting validator, `audio_base64`,
    `reference_text` *if* the engine uses a transcript, `language` — build it per the
@@ -265,14 +266,22 @@ Copy `test_server_chatterbox.py`'s structure:
    handler's first log line, label every request-scoped log line with `[<fid>]`, echo that id
    in the response, and name it in every 500 detail — so minting the `fid` at the end (the
    old fifteen-server shape) fails here.
-9. Regenerate and review: `python impl/tests/update_snapshots.py`, then
+9. `impl/tests/test_payload_cap_contract.py` — nothing to register (it globs), but it reads
+   your source and it is picky. `MAX_AUDIO_B64_LEN` must be assigned the imported
+   `tts_engine_common.MAX_AUDIO_B64_CHARS` (a private `10_000_000` fails), every
+   `*audio_base64` field must carry `max_length=MAX_AUDIO_B64_LEN`, and the comment above
+   the alias must open with "Sanity valve for the request payload" and state the duration
+   **at a named rate**: `~156 s of 24 kHz 16-bit mono (48 kB/s)`. **Divide, don't type** —
+   `pcm_seconds_for_b64_chars(MAX_AUDIO_B64_CHARS, SAMPLE_RATE)`; the fifteen people who
+   typed it instead got ten of them wrong, including "~5 min" for 156 s (issue #84).
+10. Regenerate and review: `python impl/tests/update_snapshots.py`, then
    `git diff impl/tests/snapshots/`. Never hand-edit a snapshot — capabilities are derived
    from the Pydantic model (D4).
-10. Add `impl/server_<name>.md` with engine notes and installation/run instructions.
+11. Add `impl/server_<name>.md` with engine notes and installation/run instructions.
     Follow the pattern of other server-specific markdown files in `impl`. If Phase 6 adds an
     env, include an "Alternative: from a local <Engine> git checkout (uv)" section after the
     pip recipe (model: `impl/server_chatterbox.md`).
-11. Docs: add link to engine-specific doc to `impl/README.md` and the root `README.md` Engines list.
+12. Docs: add link to engine-specific doc to `impl/README.md` and the root `README.md` Engines list.
    Update `AGENTS.md` which tracks a list and a count of supported engines - add known quirks
    for the new engine if relevant. Use the existing engine entries as a guide; keep it brief.
 

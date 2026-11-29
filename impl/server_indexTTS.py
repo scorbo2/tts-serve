@@ -93,6 +93,7 @@ from indextts.utils.model_download import snapshot_download
 from tts_engine_common import (
     DEFAULT_LANGUAGE,
     CoreHealthResponse,
+    MAX_AUDIO_B64_CHARS,
     RELEASE_VERSION,
     CoreSynthesisResponse,
     add_validation_error_handler,
@@ -134,8 +135,11 @@ SEED_MAX = 1000
 # degrade to near-garbage.  The engine hard-cuts references at 15 s.
 MIN_REF_DURATION_S = 2.0
 
-# Sanity valve for the request payload (~7 min of 22.05 kHz audio).
-MAX_AUDIO_B64_LEN = 10_000_000
+# Sanity valve for the request payload: the fleet's MAX_AUDIO_B64_CHARS (10M
+# base64 chars) decodes to ~7.5 MB, which is ~170 s of 22.05 kHz 16-bit mono
+# (44.1 kB/s).  Not a model limitation: the engine conditions on at most 15 s
+# of reference.
+MAX_AUDIO_B64_LEN = MAX_AUDIO_B64_CHARS
 
 # The webui's language dropdown.  The engine's lang_to_token() would
 # silently fall back to the 'common' vocabulary for anything else, so
