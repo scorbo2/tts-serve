@@ -219,3 +219,4 @@ supplementing it with a newer/supplemental one. This avoids code/spec drift over
   - Added support for Pocket TTS: CPU-only, 24 kHz, zero-shot cloning or one
     of the checkpoint's preset voices; per-process language via
     `POCKET_TTS_MODEL` (#56)
+  - Minor code cleanup for PocketTTS (#79)

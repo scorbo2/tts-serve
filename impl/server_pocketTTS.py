@@ -183,11 +183,9 @@ SEED_MAX = 1000
 # than this carries too little speaker information to clone.
 MIN_PROMPT_DURATION_S = 1.0
 
-# The engine truncates prompts to 30 s (``truncate=True``).
-MAX_PROMPT_DURATION_S = 30.0
-
 # Sanity valve for the request payload (~5 min of 24 kHz audio).  Not a model
-# limitation -- the reference clip is truncated to 30 s internally.
+# limitation: an over-long clip is legal, the engine simply cuts it -- see the
+# ``truncate=True`` in _voice_state_for(), which is where the window lives.
 MAX_AUDIO_B64_LEN = 10_000_000
 
 # Conditioned voice states kept for reuse (LRU).  Encoding a reference clip
@@ -660,6 +658,15 @@ def _voice_state_for(runtime: PocketRuntime, raw_audio: bytes | None, voice: str
         # conditioned state (not the file) is what we cache.
         prompt_path = write_temp_audio(raw_audio, _TEMP_AUDIO_DIR)
         try:
+            # ``truncate=True`` is the engine's own CLI posture: a clip longer
+            # than 30 s is cut to its first 30 s.  That window is a bare
+            # literal inside the engine's get_state_for_audio_prompt()
+            # (pocket_tts/models/tts_model.py, unchanged 3.3.0 -> 4.0.1), so
+            # there is nothing to import and the sentences that advertise it
+            # (the audio_base64 description, the /capabilities note) are the
+            # only copy we keep.  Issue #79 deleted our private
+            # MAX_PROMPT_DURATION_S: a constant no code reads cannot keep such
+            # a sentence honest, it can only drift.
             state = runtime.model.get_state_for_audio_prompt(Path(prompt_path), truncate=True)
         finally:
             cleanup_temp(prompt_path)
