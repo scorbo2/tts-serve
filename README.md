@@ -237,3 +237,4 @@ supplementing it with a newer/supplemental one. This avoids code/spec drift over
     `POCKET_TTS_MODEL` (#56)
   - Minor code cleanup for PocketTTS (#79)
   - Fix: the WAV output encoder is shared by every server now. (#80)
+  - Generate fid at the start of each request, not at the end. (#82)
