@@ -104,6 +104,7 @@ from kittenml import KittenTTS
 from tts_engine_common import (
     DEFAULT_LANGUAGE,
     CoreHealthResponse,
+    MAX_AUDIO_B64_CHARS,
     RELEASE_VERSION,
     CoreSynthesisResponse,
     add_validation_error_handler,
@@ -227,11 +228,13 @@ MIN_PROMPT_DURATION_S = 5.0
 # capabilities note while only the floor was checked (issue #81).
 MAX_PROMPT_DURATION_S = 30.0
 
-# Sanity valve for the request payload (a bit over 5 min of 24 kHz mono WAV).
-# Not a model limitation, and deliberately *not* the clip window: a compressed
-# upload can hide far more seconds inside these bytes than MAX_PROMPT_DURATION_S
-# allows, which is exactly why the duration check below is the real gate.
-MAX_AUDIO_B64_LEN = 10_000_000
+# Sanity valve for the request payload: the fleet's MAX_AUDIO_B64_CHARS (10M
+# base64 chars) decodes to ~7.5 MB, which is ~156 s of 24 kHz 16-bit mono (48
+# kB/s).  Not a model limitation, and deliberately *not* the clip window
+# above: a compressed upload can hide far more seconds inside these bytes than
+# MAX_PROMPT_DURATION_S allows, which is exactly why the duration check below
+# is the real gate.
+MAX_AUDIO_B64_LEN = MAX_AUDIO_B64_CHARS
 
 # ---------------------------------------------------------------------------
 # Pydantic schemas

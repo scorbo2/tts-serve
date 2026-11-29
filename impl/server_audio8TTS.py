@@ -137,6 +137,7 @@ from tts_engine_common import (
     DEFAULT_LANGUAGE,
     CoreHealthResponse,
     DeviceSpec,
+    MAX_AUDIO_B64_CHARS,
     RELEASE_VERSION,
     CoreSynthesisResponse,
     add_validation_error_handler,
@@ -253,9 +254,11 @@ MIN_GENERATION_FRAMES = 256
 # not a quality claim.
 MAX_TEXT_CHARACTERS = 1500
 
-# Sanity valve for the request payload (~85 s of 44.1 kHz audio).  Not a model
-# limitation; MAX_PROMPT_DURATION_S does the real work.
-MAX_AUDIO_B64_LEN = 10_000_000
+# Sanity valve for the request payload: the fleet's MAX_AUDIO_B64_CHARS (10M
+# base64 chars) decodes to ~7.5 MB, which is ~85 s of 44.1 kHz 16-bit mono
+# (88.2 kB/s).  Not a model limitation; MAX_PROMPT_DURATION_S does the real
+# work.
+MAX_AUDIO_B64_LEN = MAX_AUDIO_B64_CHARS
 
 # ---------------------------------------------------------------------------
 # Pydantic schemas

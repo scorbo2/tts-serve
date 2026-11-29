@@ -100,6 +100,7 @@ except AttributeError:
 from tts_engine_common import (
     DEFAULT_LANGUAGE,
     CoreHealthResponse,
+    MAX_AUDIO_B64_CHARS,
     RELEASE_VERSION,
     CoreSynthesisResponse,
     add_validation_error_handler,
@@ -170,8 +171,10 @@ SEED_MAX = 1000
 # anything shorter than 2 s yields unstable cloning.
 MIN_PROMPT_DURATION_S = 2.0
 
-# Sanity valve for the request payload (~80 s of 48 kHz audio).
-MAX_AUDIO_B64_LEN = 10_000_000
+# Sanity valve for the request payload: the fleet's MAX_AUDIO_B64_CHARS (10M
+# base64 chars) decodes to ~7.5 MB, which is ~78 s of 48 kHz 16-bit mono (96
+# kB/s).
+MAX_AUDIO_B64_LEN = MAX_AUDIO_B64_CHARS
 
 # ---------------------------------------------------------------------------
 # Pydantic schemas

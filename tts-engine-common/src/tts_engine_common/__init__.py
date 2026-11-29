@@ -11,11 +11,13 @@ answering a synthesis request does.
 from .audio import FULL_SCALE, numpy_to_wav_bytes, sanitize_audio_samples
 from .core import (
     CORE_FIELDS,
+    MAX_AUDIO_B64_CHARS,
     RELEASE_VERSION,
     SCHEMA_VERSION,
     compute_rtf,
     decode_base64,
     new_request_id,
+    pcm_seconds_for_b64_chars,
 )
 from .derive import DerivationError, build_capabilities, spec_from_schema
 from .devices import (
@@ -65,6 +67,7 @@ __all__ = [
     "DEFAULT_LANGUAGE",
     "FULL_SCALE",
     "INPUT_PREVIEW_LIMIT",
+    "MAX_AUDIO_B64_CHARS",
     "RELEASE_VERSION",
     "SCHEMA_VERSION",
     "Capabilities",
@@ -91,6 +94,7 @@ __all__ = [
     "normalize_language",
     "numpy_to_wav_bytes",
     "parse_device",
+    "pcm_seconds_for_b64_chars",
     "redact_validation_error",
     "redact_validation_errors",
     "redact_value",

@@ -63,6 +63,7 @@ from omnivoice.utils.audio import load_audio_bytes
 from tts_engine_common import (
     DEFAULT_LANGUAGE,
     CoreHealthResponse,
+    MAX_AUDIO_B64_CHARS,
     RELEASE_VERSION,
     CoreSynthesisResponse,
     add_validation_error_handler,
@@ -129,8 +130,10 @@ MIN_REF_DURATION_S = 2.0
 # (and reject absurd uploads with) the same figure.
 MAX_REF_DURATION_S = 20.0
 
-# Sanity valve for the request payload (~5 min of 24 kHz audio).
-MAX_AUDIO_B64_LEN = 10_000_000
+# Sanity valve for the request payload: the fleet's MAX_AUDIO_B64_CHARS (10M
+# base64 chars) decodes to ~7.5 MB, which is ~156 s of 24 kHz 16-bit mono (48
+# kB/s).
+MAX_AUDIO_B64_LEN = MAX_AUDIO_B64_CHARS
 
 DEFAULT_PRECISION = "bfloat16"
 

@@ -238,3 +238,8 @@ supplementing it with a newer/supplemental one. This avoids code/spec drift over
   - Minor code cleanup for PocketTTS (#79)
   - Fix: the WAV output encoder is shared by every server now. (#80)
   - Generate fid at the start of each request, not at the end. (#82)
+  - Fix: the comment explaining the `audio_base64` size cap lied in ten of the
+    fifteen servers (eight promised "~5 min of 24 kHz audio" where 10M base64
+    characters hold ~156 s; IndexTTS promised "~7 min" for 170 s). The cap is
+    one shared constant every server borrows now, and a contract test does the
+    division for every server's sentence. (#84)

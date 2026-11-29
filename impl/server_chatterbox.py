@@ -122,6 +122,7 @@ except ImportError as exc:
 from tts_engine_common import (
     DEFAULT_LANGUAGE,
     CoreHealthResponse,
+    MAX_AUDIO_B64_CHARS,
     RELEASE_VERSION,
     CoreSynthesisResponse,
     add_validation_error_handler,
@@ -195,9 +196,11 @@ SEED_MAX = 1000
 # degrade to near-garbage.  The model itself does not enforce a minimum.
 MIN_PROMPT_DURATION_S = 2.0
 
-# Sanity valve for the request payload (~5 min of 24 kHz audio).  Not a model
-# limitation -- the reference clip is truncated to 10 s internally.
-MAX_AUDIO_B64_LEN = 10_000_000
+# Sanity valve for the request payload: the fleet's MAX_AUDIO_B64_CHARS (10M
+# base64 chars) decodes to ~7.5 MB, which is ~156 s of 24 kHz 16-bit mono (48
+# kB/s).  Not a model limitation -- the reference clip is truncated to 10 s
+# internally.
+MAX_AUDIO_B64_LEN = MAX_AUDIO_B64_CHARS
 
 # ---------------------------------------------------------------------------
 # Pydantic schemas
