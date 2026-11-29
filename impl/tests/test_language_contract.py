@@ -31,7 +31,7 @@ import server_pocketTTS
 import server_qwen3TTS
 import server_qwen3TTS_mlx
 import server_voxcpm
-from helpers import b64, make_wav_bytes
+from helpers import assertRegistryCoversEveryServerScript, b64, make_wav_bytes
 
 # (server module, does the engine offer an 'auto' auto-detection sentinel?)
 SERVERS = [
@@ -123,6 +123,19 @@ def _undecodable_audio_payload(module):
     payload = _payload(module)
     payload["audio_base64"] = b64(b"this is definitely not audio")
     return payload
+
+
+# ---------------------------------------------------------------------------
+# Registration: every impl/server_*.py is covered by this contract.
+# ---------------------------------------------------------------------------
+
+
+def test_registeredServersCoverEveryImplServerScript():
+    # GIVEN the server scripts on disk,
+    # THEN this contract's registry covers exactly those modules -- a server
+    # missing from SERVERS below is asserted about *nothing* here, and nothing
+    # else in the suite notices it is missing.
+    assertRegistryCoversEveryServerScript([module for module, _ in SERVERS])
 
 
 # ---------------------------------------------------------------------------

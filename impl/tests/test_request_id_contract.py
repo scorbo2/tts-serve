@@ -33,11 +33,9 @@ the new server's own suite passes.
 
 import ast
 import inspect
-from pathlib import Path
 
 import pytest
-from _bootstrap import IMPL_DIR
-from helpers import moduleCode
+from helpers import assertRegistryCoversEveryServerScript, moduleCode
 from tts_engine_common import new_request_id
 
 import server_audio8TTS
@@ -194,10 +192,8 @@ def _responseConstruction(server_module):
 
 def test_registeredServersCoverEveryImplServerScript():
     # GIVEN the server scripts on disk,
-    # THEN this contract's registry covers exactly those modules -- the same
-    # trap test_language_contract / test_device_contract document.
-    on_disk = sorted(path.stem for path in Path(IMPL_DIR).glob("server_*.py"))
-    assert sorted(module.__name__ for module in SERVER_MODULES) == on_disk
+    # THEN this contract's registry covers exactly those modules.
+    assertRegistryCoversEveryServerScript(SERVER_MODULES)
 
 
 # ---------------------------------------------------------------------------

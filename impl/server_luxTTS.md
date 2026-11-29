@@ -144,6 +144,32 @@ invented words over whatever timbre the audio features carry.  Nothing here
 catches that — a clean, spoken reference is the only reliable input.  The 400
 covers the *empty* transcript, which is the case that crashes the solver.
 
+## The two vocoder heads (`return_smooth`)
+
+The vocoder is dual-head: a full-band 48 kHz head and a 24 kHz head upsampled
+to 48 kHz. `return_smooth` (default `false`) selects which one provides the low
+end — **it never changes the output rate**, which is 48 kHz either way (checked
+against the engine's own output, not assumed).
+
+Leave it alone unless you have something to complain about: if the output has
+metallic/high-frequency artifacts, flip it and compare. The 24 kHz head trades
+bandwidth for a smoother top end, so a clip that sounds fine on the full-band
+head can sound slightly dull on this one — that is the whole trade, not a
+quality ranking.
+
+## Concurrency
+
+Synthesis is serialized behind a server-side lock, and this one is not optional
+thread hygiene: `generate_speech()` flips the shared vocoder's `return_48k`
+flag **in place on every call** to select the head described above. Two requests
+in flight would therefore have their vocoder heads decided by whichever of them
+started last — each receiving audio from a head it never asked for. The Whisper
+pipeline and the model also carry per-call state.
+
+Both pre-flight guards (see [Nothing to speak](#nothing-to-speak)) run inside
+the same lock, which is why a `422` for unspeakable text arrives in queue order
+rather than immediately.
+
 ## Installation
 
 Start by setting up a venv (or use your conda setup):

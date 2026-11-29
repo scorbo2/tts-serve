@@ -188,3 +188,16 @@ quality loss. For best speed also `pip install "pocket-tts[quantize]"`:
 export POCKET_TTS_QUANTIZE=1
 python impl/server_pocketTTS.py
 ```
+
+## Concurrency
+
+Synthesis is serialized behind a server-side lock. The engine's
+`generate_audio()` is documented as **not thread-safe**, and the sampler draws
+from the process-global torch RNG that the server seeds per request — so two
+overlapping requests would not merely share the model, they would interleave
+their sampling and each get audio that neither seed describes.
+
+The conditioned voice-state cache (an LRU of 8, keyed by SHA-256 of the clip or
+by the preset name) is read and written under the same lock, and
+`generate_audio` is called with `copy_state=True` so a cached state can never be
+mutated by the request that happens to be running.

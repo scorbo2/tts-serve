@@ -32,13 +32,13 @@ server for one assertion, so it runs once against a real server in
 ``tts-engine-common/tests/test_errors.py``.
 """
 
-from pathlib import Path
-
 import pytest
 from fastapi.exceptions import RequestValidationError
 from fastapi.testclient import TestClient
 
 from tts_engine_common import redact_validation_error
+
+from helpers import assertRegistryCoversEveryServerScript
 
 import server_audio8TTS
 import server_breezeBlue
@@ -123,10 +123,8 @@ def _detail(response):
 
 def test_registeredServersCoverEveryImplServerScript():
     # GIVEN the servers on disk / THEN this contract's registry covers exactly
-    # those modules -- the same trap test_language_contract documents.
-    implDir = Path(server_omnivoice.__file__).parent
-    onDisk = sorted(path.stem for path in implDir.glob("server_*.py"))
-    assert sorted(module.__name__ for module in SERVER_MODULES) == onDisk
+    # those modules.
+    assertRegistryCoversEveryServerScript(SERVER_MODULES)
 
 
 def test_appRegistersSharedValidationErrorHandler(server_module):

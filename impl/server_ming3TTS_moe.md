@@ -123,3 +123,13 @@ The seed is passed to the engine, which seeds the whole pipeline itself at
 the start of each synthesis (`seed_everything(seed)` inside `synthesize`).
 The response echoes the seed used. On CUDA, reproducibility is near-exact,
 not bit-exact (non-deterministic kernels).
+
+## Concurrency
+
+Synthesis is serialized behind a server-side lock: the AR decode loop and the
+flow-matching head work against shared latent-history/KV buffers that are not
+re-entrant, and the engine seeds **process-wide** RNG at the start of every
+synthesis — so a second concurrent request would both corrupt the first one's
+buffers and steal its seeding. Because seeding is process-wide and happens per
+request, two overlapping requests would also silently break `seed`
+reproducibility even if the buffers were private.

@@ -149,3 +149,14 @@ Because that cache is keyed by file path, reference clips are staged as
 content-hashed (SHA-256) files that are **kept** on disk — repeat requests
 for the same clip reuse the engine's cache. Wipe the staging directory to
 reclaim space.
+
+## Concurrency
+
+Synthesis is serialized behind a server-side lock. The engine's `synthesize()`
+mutates shared model state — the rope deltas on the backbone, plus the
+path-keyed prompt-latent cache — and runs under `@torch.inference_mode()`,
+which is thread-affine, so two requests in flight corrupt each other rather
+than merely queueing. Seeding happens inside the same lock for the reason above
+(a warm/cold cache split is only deterministic if nothing else consumes RNG
+in between). Single-GPU throughput is the bottleneck regardless, so
+serialization costs nothing a second thread would have bought.

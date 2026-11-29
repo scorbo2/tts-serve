@@ -243,3 +243,4 @@ supplementing it with a newer/supplemental one. This avoids code/spec drift over
     characters hold ~156 s; IndexTTS promised "~7 min" for 170 s). The cap is
     one shared constant every server borrows now, and a contract test does the
     division for every server's sentence. (#84)
+  - Trim down `AGENTS.md` by a lot (it read like a Russian novel) (#83)

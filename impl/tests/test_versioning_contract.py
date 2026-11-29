@@ -30,6 +30,8 @@ from fastapi.testclient import TestClient
 from tts_engine_common import RELEASE_VERSION, SCHEMA_VERSION
 from tts_engine_common.models import CoreHealthResponse
 
+from helpers import assertRegistryCoversEveryServerScript
+
 import server_audio8TTS
 import server_breezeBlue
 import server_chatterbox
@@ -86,6 +88,19 @@ SERVER_IDS = [
 def server_module(request):
     """The server module under test."""
     return request.param
+
+
+# ---------------------------------------------------------------------------
+# Registration: every impl/server_*.py is covered by this contract.
+# ---------------------------------------------------------------------------
+
+
+def test_registeredServersCoverEveryImplServerScript():
+    # GIVEN the server scripts on disk,
+    # THEN this contract's registry covers exactly those modules -- the
+    # module docstring promises an unwired server fails here, and this is the
+    # assertion that makes that promise true.
+    assertRegistryCoversEveryServerScript(SERVER_MODULES)
 
 
 def test_health_reportsSharedReleaseVersion(server_module):
