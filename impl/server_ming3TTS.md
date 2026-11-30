@@ -17,6 +17,7 @@ environment** — one venv/conda env per server.
 Quick stats:
 
 - **Server script**: [server_ming3TTS.py](server_ming3TTS.py)
+- **GitHub**: https://github.com/inclusionAI/Ming-3.0-tts
 - **Sample rate**: 44.1 kHz (the released 0.5b checkpoint's audio-VAE rate)
 - **Default model**: `inclusionAI/Ming-3.0-tts-0.5b` (~3 GB, not gated on
   HuggingFace)

@@ -3,6 +3,7 @@
 Quick stats:
 
 - **Server script**: [server_luxTTS.py](server_luxTTS.py)
+- **GitHub**: https://github.com/ysharma3501/LuxTTS
 - **Sample rate**: 48 kHz
 - **Notes**:
   - reference audio transcript **not needed** — the engine always transcribes

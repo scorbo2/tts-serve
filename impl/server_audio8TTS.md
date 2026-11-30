@@ -3,7 +3,7 @@
 Quick stats:
 
 - **Server script**: [server_audio8TTS.py](server_audio8TTS.py)
-- **Engine**: [Audio8_TTS](https://github.com/Edge0-AI/Audio8_TTS) — a plain
+- **Engine (GitHub)**: [Audio8_TTS](https://github.com/Edge0-AI/Audio8_TTS) — a plain
   git repo that publishes **no Python package**. The checkpoint ships its own
   Transformers modelling/processor code (`modeling_arktts.py`,
   `processing_arktts.py`, …), loaded with `trust_remote_code=True`. This

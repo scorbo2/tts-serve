@@ -3,6 +3,7 @@
 Quick stats:
 
 - **Server script**: [server_fasterQwen3TTS.py](server_fasterQwen3TTS.py)
+- **GitHub**: https://github.com/andimarafioti/faster-qwen3-tts
 - **Sample rate**: 24 kHz
 - **Notes**:
   - CUDA-only fork of Qwen3-TTS

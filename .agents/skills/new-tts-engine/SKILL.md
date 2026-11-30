@@ -278,6 +278,9 @@ Copy `test_server_chatterbox.py`'s structure:
    `git diff impl/tests/snapshots/`. Never hand-edit a snapshot — capabilities are derived
    from the Pydantic model (D4).
 11. Add `impl/server_<name>.md` with engine notes and installation/run instructions.
+    Add a **GitHub**: bullet with the upstream repo — the same upstream the pip/clone
+    recipe in that doc uses. If no git repo exists, link the Hugging Face model card instead
+    in a **HuggingFace**: bullet.
     Follow the pattern of other server-specific markdown files in `impl`. If Phase 6 adds an
     env, include an "Alternative: from a local <Engine> git checkout (uv)" section after the
     pip recipe (model: `impl/server_chatterbox.md`).

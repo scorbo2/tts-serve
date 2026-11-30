@@ -3,6 +3,7 @@
 Quick stats:
 
 - **Server script**: [server_chatterbox.py](server_chatterbox.py)
+- **GitHub**: https://github.com/resemble-ai/chatterbox
 - **Sample rate**: 24 kHz
 - **Notes**: 
   - 23 supported language codes

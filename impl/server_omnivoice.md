@@ -3,6 +3,7 @@
 Quick stats:
 
 - **Server script**: [server_omnivoice.py](server_omnivoice.py)
+- **GitHub**: https://github.com/k2-fsa/OmniVoice
 - **Sample rate**: 24 kHz
 - **Notes**: 
   - reference audio transcript is optional! If omitted, whisper will be used (incurs additional overhead)

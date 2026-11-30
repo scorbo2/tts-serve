@@ -3,6 +3,7 @@
 Quick stats:
 
 - **Server script**: [server_indexTTS.py](server_indexTTS.py)
+- **GitHub**: https://github.com/index-tts/index-tts
 - **Sample rate**: 22.05 kHz
 - **Notes**:
   - reference audio transcript not used. Conditions on the reference audio alone.
