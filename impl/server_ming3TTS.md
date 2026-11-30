@@ -55,6 +55,11 @@ pip install fastapi uvicorn loguru soundfile pynini
 pip install ../path/to/tts-serve/tts-engine-common   # or: pip install -e ...
 ```
 
+On a Blackwell card (RTX 50xx, RTX PRO Blackwell, B-series) the `torch` pin
+in `requirements.txt` is wrong for your GPU and the server fails at the first
+request rather than at install time — read
+**Blackwell cards (sm_120)** below before starting it.
+
 The 0.5b checkpoint (~3 GB) downloads from HuggingFace on first start. To
 pre-fetch it and run offline:
 
@@ -71,6 +76,81 @@ cd Ming-3.0-tts
 PYTHONPATH=. MING3_TTS_MODEL=/path/to/Ming-3.0-tts-0.5b \
     python /path/to/tts-serve/impl/server_ming3TTS.py
 ```
+
+### Blackwell cards (sm_120): "no kernel image is available"
+
+`requirements.txt` pins `torch==2.6.0`, which PyPI serves as the CUDA 12.4
+build: kernels for sm_50 … sm_90 only. Upstream tests on H800/H20 (sm_90),
+so nothing in the engine repo hints at the limit. Blackwell consumer and
+workstation cards (RTX 5090, RTX PRO 4000/5000/6000) are **sm_120**, and the
+datacenter B100/B200 are sm_100 — neither exists in that wheel.
+
+The failure is late, which is what makes it misleading. Reserving memory and
+copying weights need no device kernels, so the server starts, `GET /health`
+answers 200, and the log reads `Model loaded successfully. Sample rate:
+44100 Hz, device: cuda`. What fails is the first `POST /synthesize`: a 500
+to the client, and in the server log
+
+```
+ERROR | __main__:synthesize:694 - Synthesis failed: CUDA error:
+no kernel image is available for execution on the device
+```
+
+`torch.cuda.is_available()` stays `True` throughout, and the warning torch
+prints on import (`NVIDIA … with CUDA capability sm_120 is not compatible
+with the current PyTorch installation. The current PyTorch install supports
+CUDA capabilities sm_50 … sm_90`) scrolls past somewhere in the model load.
+One command settles it — the arch list has to contain `sm_120`:
+
+```
+python -c "import torch; print(torch.__version__, torch.cuda.get_arch_list())"
+```
+
+CUDA 12.8 is the first line carrying sm_120 kernels, so the fix is torch
+>= 2.7.0 from the cu128 index. Only torch and torchaudio move —
+`transformers==4.46.3`, `x_transformers==2.9.2` and the rest of the pins are
+unchanged, and `pip check` stays clean:
+
+```
+pip install --upgrade torch==2.7.1+cu128 torchaudio==2.7.1+cu128 \
+    --index-url https://download.pytorch.org/whl/cu128
+```
+
+```
+Or the same thing inside `requirements.txt`, so a later `pip install -r` does
+not silently undo it:
+
+--extra-index-url https://download.pytorch.org/whl/cu128
+torch==2.7.1+cu128
+torchaudio==2.7.1+cu128
+```
+
+Three details that make this fussier than it looks:
+
+- **Pin the local version.** `--extra-index-url` with a bare `torch==2.7.1`
+  resolves PyPI's default wheel, which is the cu126 build — still no sm_120.
+  (PyPI's `torch==2.7.1` pulls `nvidia-cuda-runtime-cu12==12.6.77`.)
+- **The driver has to be >= 570.xx** (CUDA 12.8). Staying on 2.6.0/cu124 is
+  not an escape: sm_120 hardware needs 12.8-era kernels either way.
+- **Leave flash-attn commented out.** The wheel the engine README offers is
+  `cu12torch2.6cxx11abiFALSE-cp310`, which matches nothing in this stack, and
+  the engine's own config loader relaxes the `flash_attention_2` pins to SDPA
+  when it is absent.
+
+Measured (2026-11-30) on a 24 GB RTX PRO 4000 Blackwell with Python 3.12 and
+`torch 2.7.1+cu128`: both cloning modes return audio, ~3.3 GB VRAM for the
+loaded server, RTF 4.3 on the very first request (caches cold) and 0.41–0.44
+warm.
+
+Still broken on sm_120 after the pin change, and untested on this hardware:
+
+- **Docker.** `docker/Dockerfile` starts from
+  `pytorch/pytorch:2.6.0-cuda12.4-cudnn9-runtime` and sets
+  `TORCH_CUDA_ARCH_LIST="8.0;9.0"`; it wants a cu128 base image and `12.0` in
+  that list.
+- **aarch64 / sm_121** (GB10, DGX Spark): a third index again, see
+  `docs/04-engine-environments.md`, "The problem" (4).
+
 
 ## Voice cloning with `speak.py`
 

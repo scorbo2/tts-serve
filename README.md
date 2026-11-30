@@ -245,3 +245,4 @@ supplementing it with a newer/supplemental one. This avoids code/spec drift over
     division for every server's sentence. (#84)
   - Trim down `AGENTS.md` by a lot (it read like a Russian novel) (#83)
   - Add GitHub links to all server doc pages (#69)
+  - Add workaround note for known Ming3-TTS issue on Blackwell cards (#93)
