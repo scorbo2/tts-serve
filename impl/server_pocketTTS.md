@@ -3,6 +3,7 @@
 Quick stats:
 
 - **Server script**: [server_pocketTTS.py](server_pocketTTS.py)
+- **GitHub**: https://github.com/kyutai-labs/pocket-tts
 - **Sample rate**: 24 kHz
 - **Device**: CPU (about 100M parameters; the engine does not officially
   support GPUs, so there is no device env var and this server always loads

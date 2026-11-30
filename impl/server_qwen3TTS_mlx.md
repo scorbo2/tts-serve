@@ -11,6 +11,8 @@ API allows.
 Quick stats:
 
 - **Server script**: [server_qwen3TTS_mlx.py](server_qwen3TTS_mlx.py)
+- **Engine (GitHub)**: [Blaizzy/mlx-audio](https://github.com/Blaizzy/mlx-audio),
+  running the [QwenLM/Qwen3-TTS](https://github.com/QwenLM/Qwen3-TTS) checkpoints.
 - **Sample rate**: 24 kHz
 - **Device**: reported as `mlx` (no device-selection env var -- mlx-audio has
   no such knob; MLX itself picks its compute backend, Metal on Apple Silicon)

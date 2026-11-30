@@ -3,6 +3,7 @@
 Quick stats:
 
 - **Server script**: [server_voxcpm.py](server_voxcpm.py)
+- **GitHub**: https://github.com/OpenBMB/VoxCPM
 - **Sample rate**: 48 kHz
 - **Notes**:
   - three synthesis modes via the same `generate()` call:

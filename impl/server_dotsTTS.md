@@ -3,6 +3,7 @@
 Quick stats:
 
 - **Server script**: [server_dotsTTS.py](server_dotsTTS.py)
+- **GitHub**: https://github.com/studio-dots-ai/dots.tts
 - **Sample rate**: 48 kHz
 - **Notes**:
   - reference audio transcript is optional.

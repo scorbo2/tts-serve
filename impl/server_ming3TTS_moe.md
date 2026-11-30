@@ -14,6 +14,7 @@ stack.
 Quick stats:
 
 - **Server script**: [server_ming3TTS_moe.py](server_ming3TTS_moe.py)
+- **GitHub**: https://github.com/inclusionAI/Ming-3.0-tts
 - **Sample rate**: 44.1 kHz — the engine *enforces* 44100 as part of its
   release-contract validation (it refuses to load a checkpoint that claims
   anything else)

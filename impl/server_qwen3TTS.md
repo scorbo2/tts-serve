@@ -3,6 +3,7 @@
 Quick stats:
 
 - **Server script**: [server_qwen3TTS.py](server_qwen3TTS.py)
+- **GitHub**: https://github.com/QwenLM/Qwen3-TTS
 - **Sample rate**: 24 kHz
 - **Notes**:
   - reference audio transcript is optional; omitting it falls back to speaker-embedding-only mode.

@@ -3,6 +3,7 @@
 Quick stats:
 
 - **Server script**: [server_kittenTTS.py](server_kittenTTS.py)
+- **GitHub**: https://github.com/KittenML/KittenTTS
 - **Sample rate**: 24 kHz
 - **Device**: `KITTENTTS_DEVICE` — `auto` (default: CUDA when available,
   else CPU), `cuda`, `mps` or `cpu`. Budget roughly 8 GB of free VRAM for

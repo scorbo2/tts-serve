@@ -3,6 +3,7 @@
 Quick stats:
 
 - **Server script**: [server_breezeBlue.py](server_breezeBlue.py)
+- **GitHub**: https://github.com/breezeblue-ai/breeze-tts
 - **Sample rate**: 24 kHz
 - **Notes**:
   - two synthesis modes, both reference-based:
