@@ -52,7 +52,11 @@ Configuration (environment variables):
     BREEZEBLUE_DEVICE      CUDA device to load the model on: 'cuda' or
                            'cuda:N' for a specific GPU.  Must be a CUDA
                            device (the streaming runtime has no
-                           CPU/MPS backend).
+                           CPU/MPS backend).  The shared grammar (docs/01 D8)
+                           is checked at import time -- junk is a startup
+                           ValueError, not a torch error mid-load -- and a
+                           GPU index this box does not have fails before the
+                           checkpoint is read.
                            Default: cuda
     BREEZEBLUE_FAST_ALL    Enable the fast (CUDA-graph) inference path for
                            all stages: better TTFA/RTF, at the cost of a
@@ -89,7 +93,6 @@ import os
 import random
 import threading
 import time
-import uuid
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -128,13 +131,21 @@ except ModuleNotFoundError as exc:
 
 from tts_engine_common import (
     DEFAULT_LANGUAGE,
+    CoreHealthResponse,
+    MAX_AUDIO_B64_CHARS,
+    RELEASE_VERSION,
     CoreSynthesisResponse,
+    add_validation_error_handler,
     build_capabilities,
     capabilities_endpoint,
     cleanup_temp,
     compute_rtf,
     decode_base64,
+    new_request_id,
     normalize_language,
+    numpy_to_wav_bytes,
+    parse_device,
+    require_cuda_available,
     temp_audio_dir,
     validate_language_code,
     write_temp_audio,
@@ -145,7 +156,40 @@ from tts_engine_common import (
 # ---------------------------------------------------------------------------
 
 MODEL_NAME_OR_PATH = os.getenv("BREEZEBLUE_MODEL", "BreezeBlue/breeze-tts-2")
-DEVICE = os.getenv("BREEZEBLUE_DEVICE", "cuda")
+DEVICE_ENV = "BREEZEBLUE_DEVICE"
+DEVICE_SETTING = os.getenv(DEVICE_ENV, "cuda")
+
+# CUDA-only: the streaming runtime hard-rejects anything else at load.  The
+# old check was `DEVICE.startswith("cuda")`, which accepted 'cuda-ish' and
+# 'cuda:' and left torch to notice (docs/01 D8); this declares the engine's
+# capability and lets the shared parser hold the grammar.
+DEVICE_FAMILIES = ("cuda",)
+DEVICE_ALLOW_INDEX = True
+DEVICE_SPEC = parse_device(
+    DEVICE_SETTING,
+    env_var=DEVICE_ENV,
+    families=DEVICE_FAMILIES,
+    note="Breeze TTS 2's streaming runtime has no CPU/MPS backend",
+)
+# The canonical device string is what the grammar validated, not the raw env
+# value: parse_device strips surrounding whitespace, and everything downstream
+# (the runtime, /health, /capabilities) must see exactly what was accepted.
+DEVICE = DEVICE_SPEC.requested
+
+
+def _check_device_available() -> None:
+    """Raise unless this box can serve the configured CUDA request.
+
+    Grammar proves the spelling; it does not prove GPU 1 exists.  Asking
+    before load is what keeps "fail fast instead of partway through a model
+    download" true for a multi-GPU typo as well as a bad word.
+    """
+    require_cuda_available(
+        DEVICE_SPEC,
+        is_available=torch.cuda.is_available,
+        device_count=torch.cuda.device_count,
+        env_var=DEVICE_ENV,
+    )
 
 
 def _parse_fast_all(raw: str) -> bool:
@@ -176,20 +220,15 @@ SEED_MAX = 1000
 # Heuristic lower bound for usable speaker conditioning (clean speech).
 MIN_PROMPT_DURATION_S = 2.0
 
-# Sanity valve for the request payload (~5 min of 24 kHz audio).
-MAX_AUDIO_B64_LEN = 10_000_000
+# Sanity valve for the request payload: the fleet's MAX_AUDIO_B64_CHARS (10M
+# base64 chars) decodes to ~7.5 MB, which is ~156 s of 24 kHz 16-bit mono (48
+# kB/s).  Not a model limitation -- the clip window itself is
+# MIN_PROMPT_DURATION_S plus the decoded-duration check below.
+MAX_AUDIO_B64_LEN = MAX_AUDIO_B64_CHARS
 
 
 def _validate_config() -> None:
     """Fail fast on bad configuration instead of partway through a model load."""
-    # The streaming runtime hard-rejects non-CUDA devices at load time; the
-    # prefix (rather than an exact 'cuda') also allows multi-GPU selection
-    # like 'cuda:1'.
-    if not DEVICE.startswith("cuda"):
-        raise ValueError(
-            "BREEZEBLUE_DEVICE must be a CUDA device ('cuda' or 'cuda:N'); "
-            f"Breeze TTS 2's streaming runtime has no CPU/MPS backend, got {DEVICE!r}"
-        )
     if FAST_ALL and not FAST_CONFIG_PATH.is_file():
         # The warmup profile is part of the breeze-tts repo, so a missing
         # file means the engine packages were imported from somewhere
@@ -361,13 +400,20 @@ class SynthesisRequest(BaseModel):
 class SynthesisResponse(CoreSynthesisResponse):
     """The synthesis result (core fields from tts_engine_common, plus fid)."""
 
-    fid: str = Field(..., description="Request ID (internal).")
+    fid: str = Field(
+        ...,
+        description="Per-request id; prefixes this request's server log "
+        "lines and closes the detail of any 500 it raises.",
+    )
 
 
-class HealthResponse(BaseModel):
-    """Health / readiness check."""
+class HealthResponse(CoreHealthResponse):
+    """The /health core from tts_engine_common, with this engine's serverType.
 
-    status: Literal["ok"] = "ok"
+    model/device pick up the import-time config; version carries the shared
+    RELEASE_VERSION constant — overriding it here is how a server drifts.
+    """
+
     serverType: Literal["breeze-tts-2"] = "breeze-tts-2"
     model: str = MODEL_NAME_OR_PATH
     device: str = DEVICE
@@ -436,7 +482,7 @@ app = FastAPI(
         "serialized (single shared model).  Machine-readable parameter "
         "metadata at GET /capabilities."
     ),
-    version="0.1.0",
+    version=RELEASE_VERSION,
     lifespan=lifespan,
 )
 
@@ -447,6 +493,10 @@ app.add_api_route(
     tags=["System"],
     summary="Machine-readable description of the request parameters",
 )
+
+# FastAPI's default 422 echoes the rejected body back -- on a voice-cloning
+# server that body is someone's reference recording (issue #78).
+add_validation_error_handler(app)
 
 # ---------------------------------------------------------------------------
 # Runtime — thin wrapper around the Breeze TTS 2 inference runtime
@@ -479,6 +529,7 @@ def _get_runtime() -> BreezeBlueRuntime:
     """Return the global runtime, loading the model once on first call."""
     global _runtime
     if _runtime is None:
+        _check_device_available()
         logger.info(
             "Loading Breeze TTS 2 model '{}' on device '{}' (fast_all={}) ...",
             MODEL_NAME_OR_PATH,
@@ -601,11 +652,14 @@ def synthesize(req: SynthesisRequest) -> SynthesisResponse:
     The full parameter list is documented at GET /capabilities; the request
     schema mirrors it exactly (same model, no drift).
     """
+    # Minted at entry, not at response time (issue #82): every log line this
+    # request writes is labelled with it, and a 500 can name it.
+    fid = new_request_id()
+
     runtime = _get_runtime()
 
     # Resolve randomised seed for reproducibility.
     seed = req.seed if req.seed is not None else random.randint(SEED_MIN, SEED_MAX)
-    fid = str(uuid.uuid4())
 
     # A provided instruction (already validated non-blank) switches the
     # engine from voice-clone to voice-direction mode; strip it, like the
@@ -613,8 +667,9 @@ def synthesize(req: SynthesisRequest) -> SynthesisResponse:
     instruction = req.instruction.strip() if req.instruction else None
 
     logger.info(
-        "Synthesizing: seed={}, mode={}, text_len={}, ref_text_len={}, "
+        "[{}] Synthesizing: seed={}, mode={}, text_len={}, ref_text_len={}, "
         "cfg={:.1f}, lang={} (not forwarded)",
+        fid,
         seed,
         "voice-direction" if instruction is not None else "voice-clone",
         len(req.text),
@@ -684,7 +739,8 @@ def synthesize(req: SynthesisRequest) -> SynthesisResponse:
                 status_code=500,
                 detail=(
                     "Synthesis produced no audio; try a different seed, "
-                    "shorter text, or a different reference clip."
+                    "shorter text, or a different reference clip. "
+                    f"[fid {fid}]"
                 ),
             )
 
@@ -695,12 +751,13 @@ def synthesize(req: SynthesisRequest) -> SynthesisResponse:
         sample_rate = runtime.sample_rate
         rtf = compute_rtf(time_used, len(audio), sample_rate)
 
-        audio_bytes = _numpy_to_wav_bytes(audio, sample_rate)
+        audio_bytes = numpy_to_wav_bytes(audio, sample_rate)
         audio_b64 = base64.b64encode(audio_bytes).decode("ascii")
 
         audio_duration = len(audio) / sample_rate if sample_rate else 0.0
         logger.info(
-            "Synthesis complete: {:.1f} s wall-clock, {:.1f} s audio, RTF={}",
+            "[{}] Synthesis complete: {:.1f} s wall-clock, {:.1f} s audio, RTF={}",
+            fid,
             time_used,
             audio_duration,
             f"{rtf:.3f}" if rtf is not None else "n/a",
@@ -718,8 +775,8 @@ def synthesize(req: SynthesisRequest) -> SynthesisResponse:
     except HTTPException:
         raise
     except Exception as exc:
-        logger.error("Synthesis failed: {}", exc, exc_info=True)
-        raise HTTPException(status_code=500, detail=str(exc))
+        logger.error("[{}] Synthesis failed: {}", fid, exc, exc_info=True)
+        raise HTTPException(status_code=500, detail=f"{exc} [fid {fid}]")
     finally:
         # Clean up the temporary reference audio file.
         cleanup_temp(ref_audio_path)
@@ -749,21 +806,6 @@ def _check_reference_audio(raw_bytes: bytes) -> None:
                 f"{MIN_PROMPT_DURATION_S:.0f} s is required for usable voice cloning."
             ),
         )
-
-
-def _numpy_to_wav_bytes(audio_array: np.ndarray, sample_rate: int) -> bytes:
-    """Convert a numpy audio array to WAV-encoded bytes (PCM_16)."""
-    buffer = io.BytesIO()
-    # Clip to [-1, 1]: the PCM_16 conversion wraps out-of-range floats instead
-    # of clamping them, which would produce crackling artifacts.
-    sf.write(
-        buffer,
-        np.clip(audio_array, -1.0, 1.0),
-        sample_rate,
-        format="WAV",
-        subtype="PCM_16",
-    )
-    return buffer.getvalue()
 
 
 # ---------------------------------------------------------------------------

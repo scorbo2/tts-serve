@@ -19,8 +19,17 @@ Model weights are downloaded from HuggingFace (ResembleAI/chatterbox) on
 first start.  Set HF_TOKEN in the environment if your checkpoint needs it.
 
 Configuration (environment variables):
-    CHATTERBOX_DEVICE    Device to load the model on.  One of: cuda, mps, cpu.
-                         Default: cuda
+    CHATTERBOX_DEVICE    Device to load the model on: 'cuda', 'mps', or 'cpu'.
+                         Default: cuda.  'cuda:<index>' is deliberately NOT
+                         accepted (unlike the Ming/Qwen/VoxCPM servers): the
+                         engine's device handling is family-based, so an
+                         indexed value risks a silent mismatch between the
+                         subsystems rather than selecting GPU 1.  Pin a GPU
+                         with CUDA_VISIBLE_DEVICES=1 instead.  The shared
+                         grammar (docs/01 D8) is checked at import time;
+                         whether the requested family exists is the engine
+                         loader's own decision, which this server does not
+                         pre-empt.
     CHATTERBOX_T3_MODEL  Multilingual T3 checkpoint.  One of: v2, v3
                          (aliases t3_mtl23ls_v2 / t3_mtl23ls_v3), or a custom
                          .safetensors filename.  Default: v3 (latest release).
@@ -31,6 +40,7 @@ Configuration (environment variables):
 
 Install the engine (pinned git commit -- see note below):
     pip install "git+https://github.com/resemble-ai/chatterbox.git@5de7a54aa4e5e2baadb0182dde554908b48b85c2"
+Or use the uv environment in envs/chatterbox/ (python3 tools/serve.py chatterbox).
 
 Extra dependencies beyond the Chatterbox package:
     pip install fastapi uvicorn loguru soundfile
@@ -55,7 +65,6 @@ import os
 import random
 import threading
 import time
-import uuid
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import Literal
@@ -112,13 +121,22 @@ except ImportError as exc:
 
 from tts_engine_common import (
     DEFAULT_LANGUAGE,
+    CoreHealthResponse,
+    MAX_AUDIO_B64_CHARS,
+    RELEASE_VERSION,
     CoreSynthesisResponse,
+    add_validation_error_handler,
     build_capabilities,
     capabilities_endpoint,
+    canonical_language_codes,
+    canonical_language_literal,
     cleanup_temp,
     compute_rtf,
     decode_base64,
+    new_request_id,
     normalize_language,
+    numpy_to_wav_bytes,
+    parse_device,
     temp_audio_dir,
     write_temp_audio,
 )
@@ -127,19 +145,41 @@ from tts_engine_common import (
 # Configuration
 # ---------------------------------------------------------------------------
 
-SUPPORTED_DEVICES = ("cuda", "mps", "cpu")
-
-DEVICE = os.getenv("CHATTERBOX_DEVICE", "cuda")
+DEVICE_ENV = "CHATTERBOX_DEVICE"
+DEVICE_SETTING = os.getenv(DEVICE_ENV, "cuda")
 T3_MODEL = os.getenv("CHATTERBOX_T3_MODEL", "v3")
 MODEL_LABEL = f"chatterbox-multilingual-{T3_MODEL}"
+
+# What this engine can serve; the grammar rules are shared (docs/01 D8) and
+# this replaces the old membership tuple.
+#
+# No 'cuda:<index>': Chatterbox takes a device *family* and its loader keys its
+# own decisions on that string, so an index here is not a documented input --
+# the failure mode of an unverifiable value is a subsystem quietly landing
+# somewhere else, which is worse than a refused start.  GPU selection is
+# CUDA_VISIBLE_DEVICES' job for this engine.
+DEVICE_FAMILIES = ("cuda", "mps", "cpu")
+DEVICE_ALLOW_INDEX = False
+# Availability stays the engine's decision: its loader picks what to do when
+# the requested family is missing, and a server-side guard would pre-empt a
+# working fallback (see impl/tests/test_device_contract.py, which requires the
+# posture to be declared rather than accidentally absent).
+DEVICE_ENGINE_RESOLVES = True
+DEVICE_SPEC = parse_device(
+    DEVICE_SETTING,
+    env_var=DEVICE_ENV,
+    families=DEVICE_FAMILIES,
+    allow_index=False,
+    note="Chatterbox takes a device family; pin a GPU with CUDA_VISIBLE_DEVICES",
+)
+# The canonical device string is what the grammar validated, not the raw env
+# value: parse_device strips surrounding whitespace, and everything downstream
+# (the loader, /health, /capabilities) must see exactly what was accepted.
+DEVICE = DEVICE_SPEC.requested
 
 
 def _validate_config() -> None:
     """Fail fast on bad configuration instead of partway through a model download."""
-    if DEVICE not in SUPPORTED_DEVICES:
-        raise ValueError(
-            f"CHATTERBOX_DEVICE must be one of {SUPPORTED_DEVICES}, got {DEVICE!r}"
-        )
     if T3_MODEL not in MULTILINGUAL_T3_MODELS and not T3_MODEL.endswith(".safetensors"):
         raise ValueError(
             f"CHATTERBOX_T3_MODEL must be one of {sorted(MULTILINGUAL_T3_MODELS)} "
@@ -156,18 +196,23 @@ SEED_MAX = 1000
 # degrade to near-garbage.  The model itself does not enforce a minimum.
 MIN_PROMPT_DURATION_S = 2.0
 
-# Sanity valve for the request payload (~5 min of 24 kHz audio).  Not a model
-# limitation -- the reference clip is truncated to 10 s internally.
-MAX_AUDIO_B64_LEN = 10_000_000
+# Sanity valve for the request payload: the fleet's MAX_AUDIO_B64_CHARS (10M
+# base64 chars) decodes to ~7.5 MB, which is ~156 s of 24 kHz 16-bit mono (48
+# kB/s).  Not a model limitation -- the reference clip is truncated to 10 s
+# internally.
+MAX_AUDIO_B64_LEN = MAX_AUDIO_B64_CHARS
 
 # ---------------------------------------------------------------------------
 # Pydantic schemas
 # ---------------------------------------------------------------------------
 
 # Dynamic Literal built from the engine's own language table, so the request
-# schema, the /capabilities enum, and engine-side validation share one source.
-# (dict preserves insertion order, so the enum is stable across processes.)
-Language = Literal[tuple(SUPPORTED_LANGUAGES)]
+# schema, the /capabilities enum, and engine-side validation share one
+# source.  Built via the shared helper to pin canonical sorted order rather
+# than relying on the dict's insertion order (see
+# tts_engine_common.canonical_language_literal for the pydantic Literal
+# collision that makes relying on declaration order unsafe).
+Language = canonical_language_literal(SUPPORTED_LANGUAGES)
 
 
 class SynthesisRequest(BaseModel):
@@ -275,13 +320,20 @@ class SynthesisRequest(BaseModel):
 class SynthesisResponse(CoreSynthesisResponse):
     """The synthesis result (core fields from tts_engine_common, plus fid)."""
 
-    fid: str = Field(..., description="Request ID (internal).")
+    fid: str = Field(
+        ...,
+        description="Per-request id; prefixes this request's server log "
+        "lines and closes the detail of any 500 it raises.",
+    )
 
 
-class HealthResponse(BaseModel):
-    """Health / readiness check."""
+class HealthResponse(CoreHealthResponse):
+    """The /health core from tts_engine_common, with this engine's serverType.
 
-    status: Literal["ok"] = "ok"
+    model/device pick up the import-time config; version carries the shared
+    RELEASE_VERSION constant — overriding it here is how a server drifts.
+    """
+
     serverType: Literal["Chatterbox"] = "Chatterbox"
     model: str = MODEL_LABEL
     device: str = DEVICE
@@ -308,7 +360,7 @@ CAPABILITIES = build_capabilities(
             "clips are truncated."
         ),
     },
-    languages=list(SUPPORTED_LANGUAGES),
+    languages=list(canonical_language_codes(SUPPORTED_LANGUAGES)),
     overrides={
         "exaggeration": {"step": 0.05},
         "cfg_weight": {"step": 0.05},
@@ -346,7 +398,7 @@ app = FastAPI(
         "serialized (single shared model).  Machine-readable parameter "
         "metadata at GET /capabilities."
     ),
-    version="0.2.0",
+    version=RELEASE_VERSION,
     lifespan=lifespan,
 )
 
@@ -357,6 +409,10 @@ app.add_api_route(
     tags=["System"],
     summary="Machine-readable description of the request parameters",
 )
+
+# FastAPI's default 422 echoes the rejected body back -- on a voice-cloning
+# server that body is someone's reference recording (issue #78).
+add_validation_error_handler(app)
 
 # ---------------------------------------------------------------------------
 # Runtime — thin wrapper around the Chatterbox model
@@ -471,14 +527,19 @@ def synthesize(req: SynthesisRequest) -> SynthesisResponse:
     The full parameter list is documented at GET /capabilities; the request
     schema mirrors it exactly (same model, no drift).
     """
+    # Minted at entry, not at response time (issue #82): every log line this
+    # request writes is labelled with it, and a 500 can name it.
+    fid = new_request_id()
+
     runtime = _get_runtime()
 
     # Resolve randomised parameters.
     seed = req.seed if req.seed is not None else random.randint(SEED_MIN, SEED_MAX)
 
     logger.info(
-        "Synthesizing: seed={}, text_len={}, exaggeration={:.2f}, cfg={:.2f}, "
+        "[{}] Synthesizing: seed={}, text_len={}, exaggeration={:.2f}, cfg={:.2f}, "
         "temp={:.2f}, rep_penalty={:.2f}, min_p={:.2f}, top_p={:.2f}, lang={}",
+        fid,
         seed,
         len(req.text),
         req.exaggeration,
@@ -527,12 +588,13 @@ def synthesize(req: SynthesisRequest) -> SynthesisResponse:
         rtf = compute_rtf(time_used, len(audio_array), sample_rate)
 
         # Encode the output WAV to base64.
-        audio_bytes = _numpy_to_wav_bytes(audio_array, sample_rate)
+        audio_bytes = numpy_to_wav_bytes(audio_array, sample_rate)
         audio_b64 = base64.b64encode(audio_bytes).decode("ascii")
 
         audio_duration = len(audio_array) / sample_rate if sample_rate else 0.0
         logger.info(
-            "Synthesis complete: {:.1f} s wall-clock, {:.1f} s audio, RTF={}",
+            "[{}] Synthesis complete: {:.1f} s wall-clock, {:.1f} s audio, RTF={}",
+            fid,
             time_used,
             audio_duration,
             f"{rtf:.3f}" if rtf is not None else "n/a",
@@ -542,14 +604,14 @@ def synthesize(req: SynthesisRequest) -> SynthesisResponse:
             audio_base64=audio_b64,
             sample_rate=sample_rate,
             seed=seed,
-            fid=str(uuid.uuid4()),
+            fid=fid,
             time_used=time_used,
             rtf=rtf,
         )
 
     except Exception as exc:
-        logger.error("Synthesis failed: {}", exc, exc_info=True)
-        raise HTTPException(status_code=500, detail=str(exc))
+        logger.error("[{}] Synthesis failed: {}", fid, exc, exc_info=True)
+        raise HTTPException(status_code=500, detail=f"{exc} [fid {fid}]")
     finally:
         # Clean up the temporary reference audio file.
         cleanup_temp(prompt_audio_path)
@@ -588,21 +650,6 @@ def _check_reference_audio(raw_bytes: bytes) -> None:
                 f"{MIN_PROMPT_DURATION_S:.0f} s is required for usable voice cloning."
             ),
         )
-
-
-def _numpy_to_wav_bytes(audio_array: np.ndarray, sample_rate: int) -> bytes:
-    """Convert a numpy audio array to WAV-encoded bytes (PCM_16)."""
-    buffer = io.BytesIO()
-    # Clip to [-1, 1]: the PCM_16 conversion wraps out-of-range floats instead
-    # of clamping them, which would produce crackling artifacts.
-    sf.write(
-        buffer,
-        np.clip(audio_array, -1.0, 1.0),
-        sample_rate,
-        format="WAV",
-        subtype="PCM_16",
-    )
-    return buffer.getvalue()
 
 
 # ---------------------------------------------------------------------------

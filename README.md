@@ -34,6 +34,11 @@ Suggest a new one on the [project issues page](https://github.com/scorbo2/tts-se
 - [LuxTTS](impl/server_luxTTS.md)
 - [VoxCPM](impl/server_voxcpm.md)
 - [Breeze TTS 2](impl/server_breezeBlue.md)
+- [Pocket TTS](impl/server_pocketTTS.md)
+- [Ming 3 TTS (0.5b)](impl/server_ming3TTS.md)
+- [Ming 3 TTS (MoE)](impl/server_ming3TTS_moe.md)
+- [Audio8 TTS (Realistic Air)](impl/server_audio8TTS.md)
+- [KittenTTS 2](impl/server_kittenTTS.md)
 
 ## Quickstart
 
@@ -41,7 +46,10 @@ Refer to the `Installation` section in one of the engine-specific documents abov
 
 Note: you can install multiple engines on the same server, provided they
 each have their own environment (venv, conda). Do not install multiple engines
-in the same environment - their dependency trees will conflict.
+in the same environment - their dependency trees will conflict. With `uv`, some
+engines can also get a dedicated environment built from a local git checkout
+of the engine, and started with `python3 tools/serve.py <engine>` (see `envs/`
+and the engine's document).
 
 Once up and running, you can use the supplied `speak.py` tool to talk to it:
 
@@ -63,7 +71,7 @@ curl http://localhost:7500/health
 
 Every server has:
 - `GET /` - informational landing page
-- `GET /health` - server health
+- `GET /health` - server health (type, model, device, and the tts-serve release `version`)
 - `GET /docs` - Swagger docs
 - `POST /synthesize` - synthesize speech
 
@@ -93,6 +101,21 @@ Core response fields:
 | `rtf` | Real-time factor (`time_used` / audio duration), or `null` if not computable |
 | `fid` | Per-request id (engine extras follow, e.g. `num_steps`) |
 
+**Tracking one request.** That `fid` is minted the moment your request arrives,
+so it is on every line the server logs about it and on the end of any error it
+causes:
+
+```
+2026-11-28 14:02:11 | INFO | server_qwen3TTS:synthesize - [9f3c1a…f0] Synthesizing: seed=42, text_len=44, …
+2026-11-28 14:02:19 | INFO | server_qwen3TTS:synthesize - [9f3c1a…f0] Synthesis complete: 8.4 s wall-clock, 6.1 s audio, RTF=1.372
+```
+
+With four clients hammering one server, `grep "9f3c1a" server.log` (or the full
+id from the response) gives you exactly one request's block — and a 500 answers
+with `detail: "… [fid 9f3c1a…]"`, so the report you file points at the
+traceback you cannot see. 422s carry no id: a rejected body never reaches the
+handler that mints one.
+
 Everything else an engine supports is advertised in `GET /capabilities` with
 type, default, bounds, enum, and step info — see
 [`docs/01-server-generification.md`](docs/01-server-generification.md) for the
@@ -103,8 +126,11 @@ for how the endpoint is generated.
 
 ```
 tts-engine-common/   Shared FastAPI/Pydantic package (no torch): capabilities
-                     derivation, core models, /capabilities route, helpers.
+                     derivation, core models, /capabilities route, audio staging
+                     and the one output WAV encoder, helpers.
 impl/                The engine servers + their (GPU-free) tests.
+envs/                Optional per-engine uv environments (local engine checkouts).
+tools/               speak.py command-line testing tool; serve.py envs/ launcher.
 docs/                Design documents.
 ```
 
@@ -117,6 +143,26 @@ python -m pytest tts-engine-common/tests/ impl/tests/ tools/tests/
 # Regenerate the /capabilities snapshots after changing a request schema
 python impl/tests/update_snapshots.py
 ```
+
+### Versioning
+
+tts-serve keeps two independent version numbers — don't conflate them:
+
+- **Release version** (`RELEASE_VERSION` in `tts-engine-common/src/tts_engine_common/core.py`):
+  the number every server reports as `version` from `GET /health`. When you start a
+  release cycle, bump this constant **in the same commit** where you add the
+  README changelog placeholder below; the final value must match the release's
+  git tag (tags have no `v` prefix: `1.4`, not `v1.4`).
+- **Schema version** (`SCHEMA_VERSION`, same file): the client-contract version,
+  advertised as `schema_version` in `GET /capabilities`. Bump it **only** for
+  backwards-incompatible changes to the request/response contract — new engines
+  and new optional parameters are additive and must not bump it, because
+  version-gating clients (like `tools/speak.py`) refuse unknown schema versions
+  outright.
+
+If a release cycle breaks backwards compatibility, both numbers move: the
+release version per the usual cycle, and `SCHEMA_VERSION` once, with the
+capabilities snapshots regenerated.
 
 ## Testing
 
@@ -147,6 +193,7 @@ supplementing it with a newer/supplemental one. This avoids code/spec drift over
 - [`docs/01-server-generification.md`](docs/01-server-generification.md) — `/capabilities` design and open questions
 - [`docs/02-language-handling.md`](docs/02-language-handling.md) — Amendments to `language` parameter handling
 - [`docs/03-speak-script.md`](docs/03-speak-script.md) — addition of a handy command-line testing tool
+- [`docs/04-engine-environments.md`](docs/04-engine-environments.md) — per-engine uv environments built from local engine checkouts
 
 ## Release notes
 
@@ -165,3 +212,37 @@ supplementing it with a newer/supplemental one. This avoids code/spec drift over
   - Update new-tts-engine skill a little (#42)
 - **2026-09-27** [v1.4]
   - Added support for BreezeBlue (#20)
+- **2026-11-30** (v1.5)
+  - Added support for Ming 3 TTS: 0.5b dense and 7.9B MoE ("tiny") voice
+    cloning, two servers (the engine's two checkpoints pin conflicting
+    dependencies)
+  - Fix bug in LuxTTS where unspeakable text (`...`, `1234`,
+    markdown fragments, emoji, Cyrillic/Japanese/Korean or anything without
+    an ASCII letter or a Chinese character) would throw a 500 server error.
+    It's now a 422 with an actionable message. (#70)
+  - Added support for Audio8 TTS (Realistic Air): 44.1 kHz zero-shot cloning
+    with the reference clip's exact transcript, 23 languages detected from
+    the text, and a response `finished` flag that admits when the model ran
+    out of its context budget. (#68)
+  - Added support for KittenTTS 2: 1-bit 1.7B speech LM with 115 built-in
+    voices and zero-shot cloning; 24 kHz; also runnable from a local engine
+    checkout via `envs/kittentts/` (#60)
+  - Fix: KittenTTS advertised a 5-30 s reference-clip window but only
+    enforced the floor; an over-long clip is now a 400 (before it is staged
+    to disk) and `/capabilities` reports `max_duration_s`. (#81)
+  - Cleanup: device selection follows shared contract across every server (#73)
+  - Fix: 422 no longer echoes huge payload back to client. (#78)
+  - Added support for Pocket TTS: CPU-only, 24 kHz, zero-shot cloning or one
+    of the checkpoint's preset voices; per-process language via
+    `POCKET_TTS_MODEL` (#56)
+  - Minor code cleanup for PocketTTS (#79)
+  - Fix: the WAV output encoder is shared by every server now. (#80)
+  - Generate fid at the start of each request, not at the end. (#82)
+  - Fix: the comment explaining the `audio_base64` size cap lied in ten of the
+    fifteen servers (eight promised "~5 min of 24 kHz audio" where 10M base64
+    characters hold ~156 s; IndexTTS promised "~7 min" for 170 s). The cap is
+    one shared constant every server borrows now, and a contract test does the
+    division for every server's sentence. (#84)
+  - Trim down `AGENTS.md` by a lot (it read like a Russian novel) (#83)
+  - Add GitHub links to all server doc pages (#69)
+  - Add workaround note for known Ming3-TTS issue on Blackwell cards (#93)

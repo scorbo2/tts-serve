@@ -57,7 +57,6 @@ import os
 import random
 import threading
 import time
-import uuid
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import Any, Literal
@@ -73,12 +72,20 @@ from mlx_audio.utils import resample_audio
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from tts_engine_common import (
     DEFAULT_LANGUAGE,
+    CoreHealthResponse,
+    MAX_AUDIO_B64_CHARS,
+    RELEASE_VERSION,
     CoreSynthesisResponse,
+    add_validation_error_handler,
     build_capabilities,
     capabilities_endpoint,
+    canonical_language_codes,
+    canonical_language_literal,
     compute_rtf,
     decode_base64,
+    new_request_id,
     normalize_language,
+    numpy_to_wav_bytes,
 )
 
 # ---------------------------------------------------------------------------
@@ -91,7 +98,10 @@ MODEL_NAME_OR_PATH = os.getenv(
 
 # No device env var: mlx-audio has no device-selection argument, and MLX
 # itself auto-selects its compute backend (Metal on Apple Silicon).  "mlx" is
-# the string reported everywhere a device value is expected.
+# the string reported everywhere a device value is expected.  DEVICE_ENV = None
+# is the device contract test's declaration that the absence is deliberate
+# (impl/tests/test_device_contract.py).
+DEVICE_ENV = None
 DEVICE = "mlx"
 
 # Verified against the installed mlx-audio source: Qwen3TTSModel.ModelConfig
@@ -109,8 +119,10 @@ SEED_MAX = 1000
 # near-garbage. Mirrors server_qwen3TTS.py's MIN_REF_DURATION_S.
 MIN_REF_DURATION_S = 2.0
 
-# Sanity valve for the request payload (~5 min of 24 kHz audio).
-MAX_AUDIO_B64_LEN = 10_000_000
+# Sanity valve for the request payload: the fleet's MAX_AUDIO_B64_CHARS (10M
+# base64 chars) decodes to ~7.5 MB, which is ~156 s of 24 kHz 16-bit mono (48
+# kB/s).
+MAX_AUDIO_B64_LEN = MAX_AUDIO_B64_CHARS
 
 # Identical to server_qwen3TTS.py's table: both servers wrap the same
 # Qwen3-TTS Base checkpoint family, and mlx-audio's Qwen3TTS Model.generate()
@@ -142,8 +154,10 @@ LANGUAGE_CODES = tuple(LANGUAGE_CODE_TO_NAME)
 
 # Dynamic Literal over the Base checkpoint's language codes (+ the engine's
 # 'auto' auto-detection sentinel, mlx-audio's own default for `lang_code`) so
-# the request schema and the /capabilities enum share one source.
-Language = Literal[("auto", *LANGUAGE_CODES)]
+# the request schema and the /capabilities enum share one source.  Built via
+# the shared helper to pin canonical order; see
+# tts_engine_common.canonical_language_literal for why that pinning matters.
+Language = canonical_language_literal(LANGUAGE_CODES, auto=True)
 
 
 class SynthesisRequest(BaseModel):
@@ -226,13 +240,20 @@ class SynthesisRequest(BaseModel):
 class SynthesisResponse(CoreSynthesisResponse):
     """The synthesis result (core fields from tts_engine_common, plus fid)."""
 
-    fid: str = Field(..., description="Request ID (internal).")
+    fid: str = Field(
+        ...,
+        description="Per-request id; prefixes this request's server log "
+        "lines and closes the detail of any 500 it raises.",
+    )
 
 
-class HealthResponse(BaseModel):
-    """Health / readiness check."""
+class HealthResponse(CoreHealthResponse):
+    """The /health core from tts_engine_common, with this engine's serverType.
 
-    status: Literal["ok"] = "ok"
+    model/device pick up the import-time config; version carries the shared
+    RELEASE_VERSION constant — overriding it here is how a server drifts.
+    """
+
     serverType: Literal["Qwen3-TTS-MLX"] = "Qwen3-TTS-MLX"
     model: str = MODEL_NAME_OR_PATH
     device: str = DEVICE
@@ -261,7 +282,7 @@ CAPABILITIES = build_capabilities(
             "high-quality cloning."
         ),
     },
-    languages=sorted(LANGUAGE_CODES),
+    languages=list(canonical_language_codes(LANGUAGE_CODES)),
 )
 
 # ---------------------------------------------------------------------------
@@ -290,7 +311,7 @@ app = FastAPI(
         "cloned speech.  Machine-readable parameter metadata at "
         "GET /capabilities."
     ),
-    version="0.1.0",
+    version=RELEASE_VERSION,
     lifespan=lifespan,
 )
 
@@ -301,6 +322,10 @@ app.add_api_route(
     tags=["System"],
     summary="Machine-readable description of the request parameters",
 )
+
+# FastAPI's default 422 echoes the rejected body back -- on a voice-cloning
+# server that body is someone's reference recording (issue #78).
+add_validation_error_handler(app)
 
 # ---------------------------------------------------------------------------
 # Runtime — thin wrapper around the mlx-audio Qwen3-TTS model
@@ -408,6 +433,10 @@ def synthesize(req: SynthesisRequest) -> SynthesisResponse:
     The full parameter list is documented at GET /capabilities; the request
     schema mirrors it exactly (same model, no drift).
     """
+    # Minted at entry, not at response time (issue #82): every log line this
+    # request writes is labelled with it, and a 500 can name it.
+    fid = new_request_id()
+
     runtime = _get_runtime()
 
     # Resolve randomised seed for reproducibility.
@@ -418,8 +447,9 @@ def synthesize(req: SynthesisRequest) -> SynthesisResponse:
     engine_language = LANGUAGE_CODE_TO_NAME.get(req.language, req.language)
 
     logger.info(
-        "Synthesizing: seed={}, text_len={}, ref_text_len={}, "
+        "[{}] Synthesizing: seed={}, text_len={}, ref_text_len={}, "
         "lang={} (engine: {})",
+        fid,
         seed,
         len(req.text),
         len(req.reference_text),
@@ -466,8 +496,9 @@ def synthesize(req: SynthesisRequest) -> SynthesisResponse:
 
         if not chunks:
             logger.warning(
-                "Synthesis produced no audio: seed={}, text={!r}, lang={} "
+                "[{}] Synthesis produced no audio: seed={}, text={!r}, lang={} "
                 "(engine: {})",
+                fid,
                 seed,
                 req.text,
                 req.language,
@@ -475,19 +506,23 @@ def synthesize(req: SynthesisRequest) -> SynthesisResponse:
             )
             raise HTTPException(
                 status_code=500,
-                detail="The model produced no audio for the supplied text.",
+                detail=(
+                    "The model produced no audio for the supplied text. "
+                    f"[fid {fid}]"
+                ),
             )
 
         wav = np.concatenate(chunks) if len(chunks) > 1 else chunks[0]
 
         rtf = compute_rtf(time_used, len(wav), sr)
 
-        audio_bytes = _numpy_to_wav_bytes(wav, sr)
+        audio_bytes = numpy_to_wav_bytes(wav, sr)
         audio_b64 = base64.b64encode(audio_bytes).decode("ascii")
 
         audio_duration = len(wav) / sr if sr else 0.0
         logger.info(
-            "Synthesis complete: {:.1f} s wall-clock, {:.1f} s audio, RTF={}",
+            "[{}] Synthesis complete: {:.1f} s wall-clock, {:.1f} s audio, RTF={}",
+            fid,
             time_used,
             audio_duration,
             f"{rtf:.3f}" if rtf is not None else "n/a",
@@ -497,7 +532,7 @@ def synthesize(req: SynthesisRequest) -> SynthesisResponse:
             audio_base64=audio_b64,
             sample_rate=sr,
             seed=seed,
-            fid=str(uuid.uuid4()),
+            fid=fid,
             time_used=time_used,
             rtf=rtf,
         )
@@ -505,8 +540,8 @@ def synthesize(req: SynthesisRequest) -> SynthesisResponse:
     except HTTPException:
         raise
     except Exception as exc:
-        logger.error("Synthesis failed: {}", exc, exc_info=True)
-        raise HTTPException(status_code=500, detail=str(exc))
+        logger.error("[{}] Synthesis failed: {}", fid, exc, exc_info=True)
+        raise HTTPException(status_code=500, detail=f"{exc} [fid {fid}]")
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -552,21 +587,6 @@ def _prepare_ref_audio(ref_wav: np.ndarray, ref_sr: int, sample_rate: int):
         arr = resample_audio(arr, ref_sr, sample_rate)
 
     return mx.array(arr)
-
-
-def _numpy_to_wav_bytes(audio_array: np.ndarray, sample_rate: int) -> bytes:
-    """Convert a numpy audio array to WAV-encoded bytes (PCM_16)."""
-    buffer = io.BytesIO()
-    # Clip to [-1, 1]: the PCM_16 conversion wraps out-of-range floats instead
-    # of clamping them, which would produce crackling artifacts.
-    sf.write(
-        buffer,
-        np.clip(audio_array, -1.0, 1.0),
-        sample_rate,
-        format="WAV",
-        subtype="PCM_16",
-    )
-    return buffer.getvalue()
 
 
 # ---------------------------------------------------------------------------

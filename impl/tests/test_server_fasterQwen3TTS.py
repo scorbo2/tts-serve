@@ -89,6 +89,10 @@ def test_health(client):
     assert body["serverType"] == "faster-qwen3-tts"
     assert body["device"] == srv.DEVICE
     assert body["model"] == srv.MODEL_NAME_OR_PATH
+    # The tts-serve release version comes from the single shared constant;
+    # pinning to srv.RELEASE_VERSION (not a literal) keeps this release-proof
+    # while still catching a server that forgot to wire it in.
+    assert body["version"] == srv.RELEASE_VERSION
 
 
 def test_root_landing_page(client):
@@ -311,7 +315,7 @@ def fake_model(monkeypatch):
             model=model, sample_rate=srv.SAMPLE_RATE, device=srv.DEVICE
         ),
     )
-    monkeypatch.setattr(srv, "_numpy_to_wav_bytes", lambda arr, sr: b"RIFFfake")
+    monkeypatch.setattr(srv, "numpy_to_wav_bytes", lambda arr, sr: b"RIFFfake")
     return model
 
 

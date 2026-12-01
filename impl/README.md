@@ -24,6 +24,11 @@ More information:
 - [LuxTTS](server_luxTTS.md)
 - [VoxCPM](server_voxcpm.md)
 - [Breeze TTS 2](server_breezeBlue.md)
+- [Ming 3 TTS (0.5b)](server_ming3TTS.md)
+- [Ming 3 TTS (MoE)](server_ming3TTS_moe.md)
+- [Pocket TTS](server_pocketTTS.md)
+- [Audio8 TTS (Realistic Air)](server_audio8TTS.md)
+- [KittenTTS 2](server_kittenTTS.md)
 
 
 ## Running
@@ -51,6 +56,11 @@ format differs map it at their own server — the client never sees it:
 Engines with auto-detection expose it as the special value `auto`
 (Qwen3-TTS, Qwen3-TTS (MLX), faster-qwen3-tts, dots.tts).
 
+**Ming 3 TTS** (both servers) needs no mapping table: the engine accepts the
+two-letter codes as-is. Like IndexTTS-2.5, only the advertised codes pass
+validation, and neither Ming task offers auto-detection, so there is no
+`auto`.
+
 **LuxTTS** and **Breeze TTS 2** are the no-support case: the engine has no
 language parameter at all (LuxTTS's tokenizer auto-detects English and
 Chinese per text segment; Breeze is bilingual and auto-detects from the
@@ -58,110 +68,118 @@ input text), so the server accepts any well-formed two-letter code for API
 consistency, does not forward it, and advertises `languages: null` in
 capabilities.
 
+**Pocket TTS** is a single-language-per-instance engine: the model is chosen
+at startup (`POCKET_TTS_MODEL`, or a custom config via `POCKET_TTS_CONFIG`
+for community/offline checkpoints), so the server accepts any well-formed
+two-letter code, does not forward it, and advertises `languages: null` in
+capabilities (the no-support case) — the loaded checkpoint shows up in the
+`model` label.
+
+**Audio8 TTS** is the same no-support case with the opposite deployment
+shape: one checkpoint speaks 23 languages and picks the language from the
+input text, so there is nothing to forward and nothing to select at startup.
+The server accepts any well-formed two-letter code, never forwards it, and
+advertises `languages: null`.
+
+**KittenTTS 2** is also the no-support case, with a twist: the language is
+carried by the *speaker* — the engine has no language parameter, and its
+115 built-in voices include non-English ones named after their language
+(`German`, `Arabic`, ...). The server accepts any well-formed two-letter
+code, does not forward it, and advertises `languages: null`.
+
 ## Engine-specific notes
 
-- **Chatterbox** — no `reference_text` field: it conditions purely on the
-  reference audio. Output is PerTh-watermarked by the library itself. Only the
-  first 10 s of the reference clip are used.
-- **OmniVoice** — omitting `reference_text` triggers an on-the-fly Whisper
-  transcription; the first such request pays the ASR model load. References
-  over 20 s are trimmed at the largest silence gap.
-- **Qwen3-TTS** — `language` takes two-letter codes (`en`, `zh`, ...) or
-  `auto` for auto-detection (mapped to the engine's lowercase names
-  internally). Omitting `reference_text` transparently enables
-  speaker-embedding-only mode (`x_vector_only_mode`), since the engine's
-  in-context mode hard-requires a transcript.
-- **Qwen3-TTS (MLX)** — Apple-Silicon-native counterpart to Qwen3-TTS, run
-  through `mlx-audio` instead of `qwen_tts`/PyTorch, for a controlled A/B
-  comparison between the two backends. ICL cloning only, so `reference_text`
-  is **required** (no speaker-embedding fallback). No device env var: MLX has
-  no device-selection knob, so `device` is always reported as `mlx`. `seed`
-  is meaningful (seeds MLX's global RNG via `mx.random.seed()`, which drives
-  the talker's token sampling). Does not (yet) expose `temperature` /
-  `top_p` / `repetition_penalty`, long-text chunking, streaming, or
-  voice-library profiles — see
-  [server_qwen3TTS_mlx.md](server_qwen3TTS_mlx.md) for the full list.
-- **faster-qwen3-tts** — CUDA-only fork of Qwen3-TTS (its CUDA-graph backend
-  rejects non-CUDA devices at load time; PyTorch ≥ 2.5.1 required).
-  `xvec_only` (default `true`) selects x-vector mode: the reference audio
-  supplies a speaker embedding, the voice stays consistent across requests
-  (recommended for sentence-by-sentence streaming), and `reference_text` is
-  ignored. `xvec_only=false` switches to ICL mode: `reference_text` becomes
-  **required** (no automatic fallback to x-vector mode) and the voice can vary
-  between requests — pass the same `seed` for each sentence when streaming.
-  `language` takes two-letter codes or `auto` (mapped to the engine's
-  lowercase names).
-- **dots.tts** — 48 kHz output (unlike the 24 kHz engines). The runtime
-  demands a file path for the prompt audio, so the server writes a temp file;
-  the reference transcript is optional. `language` takes two-letter codes or
-  `auto` (mapped to the engine's uppercase codes / `auto_detect`).
-- **IndexTTS-2.5** — 22.05 kHz output (third distinct rate). No
-  `reference_text` field: it conditions on the reference audio alone, and
-  only its first 15 s are used (hard cut). The engine wants file paths for
-  prompt audio, so reference clips are staged as content-hashed (SHA-256)
-  temp files that are *kept* — the model caches conditioning per path, so
-  per-request deletion would race a queued request for the same clip; wipe
-  the staging dir to reclaim space. Emotion is steered with at most one of
-  `emotion_audio_base64` (a second clip; `emotion_alpha` blends it with the
-  speaker's own emotion),   `emotion_vector` (8 components
-   `[happy, angry, sad, afraid, disgusted, melancholic, surprised, calm]` —
-   the same names the capabilities doc advertises in `item_labels`), or
-   `emotion_text` (free text; requires starting the server with
-   `INDEXTTS_USE_QWEN_EMO=1`, else 400). `duration_factor` stretches
-   (>1) / compresses (<1) output length. `seed` is best-effort (the engine's
-   inference API has no seed parameter).
-- **LuxTTS** — 48 kHz output (with dots.tts). No `reference_text` field:
-  the engine *always* transcribes the reference clip with Whisper
-  (openai/whisper-base on GPU, whisper-tiny on CPU) and conditions on that —
-  every request pays the ASR cost, and the first request after startup also
-  pays a one-time librosa initialisation (~10 s). No `language` forwarding:
-  the engine's tokenizer auto-detects English and Chinese per segment
-  (other scripts are dropped). `seed` is meaningful (solver initial noise
-  from the PyTorch RNG): bit-identical output on CPU, near-identical on
-  CUDA (non-deterministic GPU kernels). The runtime demands a file path for
-  prompt audio,
-  so the server writes a temp file; the reference is one-shot (no engine
-  prompt cache), so the file is deleted per request. Synthesis is serialized
-  with a lock: `generate_speech()` mutates the shared vocoder's `return_48k`
-  flag in place. `return_smooth` selects the 24 kHz vocoder head
-  (upsampled to 48 kHz) instead of the full-band 48 kHz head — same rate,
-  different artifact profile; try it if you hear metallic artifacts.
-- **VoxCPM** — 48 kHz output (with dots.tts and LuxTTS). Supports three
-  modes: voice design (no reference audio -- a `(control instruction)` prefix
-  in `text` steers the generated voice), controllable cloning (reference audio
-  only), and ultimate cloning (reference audio + exact transcript). Unlike most
-  tts-serve engines, `reference_audio` is **optional** in capabilities (voice
-  design needs no clip); `reference_text` is only accepted together with
-  `audio_base64` (a transcript alone is a `422`). Cloning needs a VoxCPM2
-  checkpoint -- the engine rejects reference audio on VoxCPM1 models. No
-  `language` forwarding: the text encoder auto-detects the language from input
-  text (30 supported). `seed` is meaningful -- bit-identical on CPU, near-
-  identical on CUDA (non-deterministic GPU kernels); the response echoes the
-  seed the engine actually used (it increments the seed on bad-case retries).
-  The runtime demands a file
-  path for reference audio, so the server writes a temp file; the engine
-  re-encodes each request (no path-keyed cache), so the file is deleted per
-  request. Synthesis is serialized with a lock: KV caches are mutated in place,
-  `torch.compile`d functions are not re-entrant, and `@torch.inference_mode()`
-  contexts are thread-affine.
-- **Breeze TTS 2** — CUDA-only (the streaming runtime hard-rejects non-CUDA
-  devices). Voice clone and voice direction only — the engine's voice-design
-  mode is deliberately not exposed (the client does not support it), so
-  `audio_base64` and `reference_text` (the exact transcript) are both
-  **required**. An optional `instruction` switches to voice direction
-  (same speaker, steered delivery); `cfg_scale` (default 1.0, README
-  recommends 4) strengthens instruction-following (a non-default value
-  requires `instruction` — 422 without it, since the CFG branch only
-  exists in voice-direction mode). No `language` forwarding:
-  the engine auto-detects English/Chinese from text, so capabilities
-  advertise `languages: null`. `seed` is meaningful (near-exact on CUDA —
-  non-deterministic kernels). The checkpoint must be a *local directory*
-  (the bundled `audio_tokenizer/` subdirectory is read from disk); the
-  runtime demands a file path for reference audio and re-encodes it per
-  request, so the temp file is deleted per request. Synthesis is serialized
-  with a lock (shared KV/codec state; the engine's own API is single-request).
-  `BREEZEBLUE_FAST_ALL=1` enables the CUDA-graph fast path (one-time warmup
-  from the engine repo's `configs/fast.json`, ~14.4 GiB vs ~7.7 GiB eager).
+What you need in order to *choose* between engines: output rate, whether the
+reference clip and its transcript are required, whether `language` is
+forwarded, and the behaviour that surprises people. Nothing else lives here —
+installation, env vars, limits, measured numbers and engine internals belong to
+the linked document, and the authoritative parameter list is always that
+server's own `GET /capabilities`.
+
+- **[Chatterbox](server_chatterbox.md)** — 24 kHz.
+  Conditions on the reference audio alone: there is no `reference_text` field,
+  and only the clip's first 10 s is used. Output is PerTh-watermarked by the library.
+
+- **[OmniVoice](server_omnivoice.md)** — 24 kHz.
+  `reference_text` is optional; omit it and Whisper transcribes the clip (the
+  first such request also pays the ASR model load). Clips over 20 s are trimmed
+  at their largest silence gap rather than rejected.
+
+- **[Qwen3-TTS](server_qwen3TTS.md)** — 24 kHz.
+  `language` is an enum plus `auto` (codes map to the engine's names). Omitting
+  `reference_text` transparently enables speaker-embedding-only mode, since the
+  engine's in-context mode hard-requires a transcript.
+
+- **[Qwen3-TTS (MLX)](server_qwen3TTS_mlx.md)** — 24 kHz, Apple Silicon via `mlx-audio`.
+  ICL cloning only, so `reference_text` is **required** (no embedding fallback).
+  MLX has no device knob (`device` is always `mlx`), and sampler knobs, long-text
+  chunking, streaming and preset voices are not exposed.
+
+- **[Faster Qwen3-TTS](server_fasterQwen3TTS.md)** — 24 kHz, CUDA-only.
+  `xvec_only` (default `true`) is x-vector mode: `reference_text` is ignored and
+  the voice stays consistent across requests, which is what sentence-by-sentence
+  streaming wants. `xvec_only=false` is ICL mode: the transcript is **required**
+  and the voice can vary, so hold `seed` fixed across a stream.
+
+- **[dots.tts](server_dotsTTS.md)** — 48 kHz.
+  The transcript is optional and `language` takes an enum plus `auto`. No device
+  env var: the runtime picks CUDA or CPU itself, so the reported device is
+  machine-dependent.
+
+- **[Index-TTS](server_indexTTS.md)** — 22.05 kHz.
+  Conditions on audio alone (no `reference_text`; the first 15 s are used). Five
+  language codes, no `auto`. Has the richest emotion surface in the fleet — at
+  most one of an emotion clip, an 8-slot named vector, or free text. `seed` is
+  best-effort: the engine's inference API has no seed parameter.
+
+- **[LuxTTS](server_luxTTS.md)** — 48 kHz.
+  No `reference_text`: the engine transcribes the clip with Whisper on *every*
+  request. Text the tokenizer empties is a `422`, and a clip with nothing
+  transcribable inside its `prompt_duration` window (not its whole length) is a
+  `400`. No language forwarding; `return_smooth` swaps the vocoder head.
+
+- **[VoxCPM](server_voxcpm.md)** — 48 kHz.
+  Three modes: voice design, controllable cloning, ultimate cloning. Unlike most
+  engines `reference_audio` is **optional** (voice design needs none), while
+  `reference_text` without a clip is a `422`. The response's `seed` is the
+  engine's `last_successful_seed`, which `retry_badcase` may have incremented.
+
+- **[Breeze TTS 2](server_breezeBlue.md)** — 24 kHz, CUDA-only.
+  Voice clone and voice direction only, so `audio_base64` **and** its exact
+  `reference_text` are both required; `instruction` switches to direction, and a
+  non-default `cfg_scale` requires it. `BREEZEBLUE_MODEL` must be a local
+  checkpoint directory, not a Hub id.
+
+- **[Ming 3 TTS (0.5b)](server_ming3TTS.md)** and **[Ming 3 TTS (MoE)](server_ming3TTS_moe.md)** — 44.1 kHz.
+  Two servers because the two checkpoints pin conflicting dependencies; run them
+  in separate environments. Language codes go to the engine verbatim, no `auto`.
+  The 0.5b treats `reference_text` as optional and keeps content-hashed staged
+  clips (its prompt cache is in memory, so only a restart makes a clip cold
+  again). The MoE is ICL-only (`reference_text` **required**), picks its
+  `seed`/`multilingual` task from the language code, and adds a `stopped` flag to
+  the response.
+
+- **[Pocket TTS](server_pocketTTS.md)** — 24 kHz, CPU-only.
+  The voice comes from `audio_base64` (zero-shot; needs the gated weights), a
+  preset `voice`, or the loaded language's default — asking for a clip *and* a
+  preset is a `422`. One instance serves one language, so `language` is accepted
+  but not forwarded. `POCKET_TTS_CONFIG` loads community YAML instead of a
+  `POCKET_TTS_MODEL`, and presets are unavailable then.
+
+- **[Audio8 TTS (Realistic Air)](server_audio8TTS.md)** — 44.1 kHz.
+  The only engine with no package to install: the checkpoint ships its own
+  modelling code (`trust_remote_code`). The clip and its exact transcript are one
+  unit — each alone is a `422`. Nothing is ever truncated: the model's single
+  2048-position text+audio budget is what makes the clip window 2–20 s and the
+  text cap 1500 characters, and the response's `finished` flag is the truncation
+  signal.
+
+- **[KittenTTS 2](server_kittenTTS.md)** — 24 kHz.
+  One of the checkpoint's built-in `voice`s **or** `audio_base64` cloning, never
+  both. `reference_text` is optional (omitting it runs English-mode Whisper), and
+  the advertised 5–30 s clip window is enforced at both ends before the clip is
+  staged. Expression control lives inside `text` as tags.
+
 
 ## Tests (`tests/`)
 
@@ -191,13 +209,32 @@ What is covered:
   (stubbed runtime, empty generator).
 - The `/synthesize` success path with a fake model — pins what the server
   forwards to the engine: faster-qwen3-tts (the `xvec_only` mode flag and
-  transcript handling) and Breeze TTS 2 (request dict, template selection,
-  guidance kwargs, seed/request-id forwarding); real audio generation is
-  still out of scope.
+  transcript handling), Breeze TTS 2 (request dict, template selection,
+  guidance kwargs, seed/request-id forwarding), and both Ming 3 TTS servers
+  (engine task/knob forwarding, seed handling — server-side re-seeding on
+  the 0.5b, engine-side on the MoE — and staged-file kept vs deleted per
+  request); real audio generation is still out of scope.
+- Cross-server contract tests, one file per contract, run against every
+  `impl/server_*.py` registered in that file's list (`SERVERS` /
+  `SERVER_MODULES`) — a new engine that skips the registration is covered by
+  none of them, so the registration step is part of adding an engine.
+  `test_language_contract.py` (docs/02), `test_versioning_contract.py`
+  (`RELEASE_VERSION` in `/health`, `schema_version` in `/capabilities`),
+  `test_device_contract.py` (docs/01 D8: the device string is parsed by the
+  shared grammar, the engine's own family set is declared as data, and the
+  "does this GPU exist" check runs in the load path before the checkpoint —
+  that file also globs `impl/server_*.py` and fails on an unregistered
+  server), and `test_error_contract.py` (docs/01 §3.4.1: every server registers
+  the shared redacting 422 handler, so a rejected request never gets its own
+  multi-megabyte reference clip back). The device test's grammar cases import
+  each server in a **fresh
+  subprocess** with the device variable overridden, because the in-process
+  suite pins that variable (`tests/_bootstrap.py`) and the grammar runs at
+  import.
 
 What is *not* covered: actual synthesis (needs a real model + GPU).  The
 `/synthesize` success path is exercised only where a test installs a fake
-model (faster-qwen3-tts and Breeze TTS 2).
+model (faster-qwen3-tts, Breeze TTS 2, Ming 3 TTS ×2).
 
 ### Snapshots
 
@@ -207,11 +244,12 @@ Regenerate after changing a server's request schema (or engine constants):
 python tests/update_snapshots.py
 ```
 
-Then review the diff. The dots.tts and IndexTTS-2.5 snapshots record the
-`device` observed on the generating machine; their tests compare everything
-except `device` (machine-dependent — the runtime auto-selects) and only
-assert the value is a sane one (`cuda`/`cpu` for dots.tts;
-`cuda`/`cpu`/`mps`/`xpu` for IndexTTS-2.5).
+Then review the diff. The dots.tts, IndexTTS-2.5 and KittenTTS snapshots
+record the `device` observed on the generating machine; their tests compare
+everything except `device` (machine-dependent — the runtime auto-selects)
+and only assert the value is a sane one (`cuda`/`cpu` for dots.tts and
+KittenTTS — the torch backend has no auto-MPS; `cuda`/`cpu`/`mps`/`xpu` for
+IndexTTS-2.5).
 
 ### Gotchas
 

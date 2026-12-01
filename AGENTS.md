@@ -1,54 +1,213 @@
 # AGENTS.md
 
+Instructions for an agent working in this repo — the things you cannot infer
+from the code and would otherwise get wrong. **This file is not institutional
+memory.** Rationale for a decision lives in `docs/`, the reason a test exists
+lives in that test module's docstring, and per-engine behaviour lives beside the
+engine in `impl/server_<name>.md`. Read [Where things live](#where-things-live)
+before adding a paragraph here.
+
 ## Commands (run from repo root)
 
-- Full test suite (no torch, GPU, or engine packages needed — verified on a bare dev box):
+- Full test suite (no torch, GPU, or engine packages needed):
   `python -m pytest tts-engine-common/tests/ impl/tests/ tools/tests/`
 - Single test: plain pytest, e.g. `python -m pytest impl/tests/test_server_omnivoice.py -k seed`
-- After changing a server's request schema or engine constants, regenerate snapshots and review the diff:
-  `python impl/tests/update_snapshots.py`
-- `tts-engine-common` does **not** need to be installed for tests — its conftest (and `impl/tests/_bootstrap.py`) add `src/` to `sys.path`.
-- No lint, typecheck, formatter, lockfile, CI, or pre-commit is configured. Don't go looking for it or invent one.
-- Actually running a server requires the engine package + a GPU and downloads model weights from HuggingFace on first start. The test suite never does this.
+- After changing a server's request schema or engine constants: regenerate
+  snapshots and review the diff, `python impl/tests/update_snapshots.py`
+- `tts-engine-common` does **not** need installing for tests —
+  `impl/tests/_bootstrap.py` (via `conftest.py`) puts it on `sys.path`.
+- No lint, typecheck, formatter, lockfile, CI, or pre-commit is configured.
+  Don't go looking for it and don't invent one.
+- Running a server for real needs the engine package + a GPU, and downloads
+  weights from HuggingFace on first start. The test suite never does this.
+- `python3 tools/serve.py <engine>` launches an `envs/` environment (syncs the
+  venv only when inputs changed, then execs the server); `tools/speak.py` is a
+  stdlib-only client for any running server.
 
 ## Layout
 
-- `tts-engine-common/` — shared FastAPI + Pydantic package. Design constraint: **no torch, no engine deps** — it must stay importable and testable on any box (see `pyproject.toml` comment and `docs/01-server-generification.md` D7).
-- `impl/` — ten standalone FastAPI server scripts, one per engine: `server_breezeBlue.py`, `server_chatterbox.py`, `server_omnivoice.py`, `server_qwen3TTS.py`, `server_qwen3TTS_mlx.py`, `server_fasterQwen3TTS.py`, `server_dotsTTS.py`, `server_indexTTS.py`, `server_luxTTS.py`, `server_voxcpm.py`. Run via `python impl/server_<name>.py` or uvicorn; env config is documented in each module's docstring.
-- `impl/tests/` — GPU-free test suite + committed `/capabilities` snapshots (`snapshots/`).
-- `tools/` — `speak.py`, a command-line testing tool for any engine server: stdlib-only (no torch, no engine deps, no need to install `tts-engine-common`), discovers engine parameters from `GET /capabilities`. GPU-free tests in `tools/tests/` (network and aplay stubbed). Spec: `docs/03-speak-script.md`.
-- `docs/` — design docs; `01-server-generification.md` contains the binding decisions (D1–D7).
+- `tts-engine-common/` — shared FastAPI + Pydantic package. Hard constraint (D7):
+  **no torch, no engine deps** — it must stay importable and testable on any
+  box. NumPy/soundfile are imported *inside* function bodies and declared as the
+  optional `audio` extra, so `import tts_engine_common` works without them.
+- `impl/` — fifteen standalone servers, one per engine: `impl/server_<name>.py`
+  + matching `impl/server_<name>.md` + `impl/tests/test_server_<name>.py`. Env
+  config is documented in each module's docstring.
+- `impl/tests/` — GPU-free HTTP-surface suite, committed `/capabilities`
+  snapshots (`snapshots/`), import-only engine stubs (`stubs/`).
+- `tools/`, `envs/`, `docs/` — client CLI, optional per-engine uv projects, design docs.
 
-## Architecture facts that change how you work
+## Contract rules
 
-- The Pydantic `SynthesisRequest` model is the single source of truth: `GET /capabilities` is **derived** from it at import time via `build_capabilities()` (decision D4). Change the model, then regenerate the snapshot — never hand-edit the capabilities doc or a snapshot to match.
-- Request models use `extra="forbid"` deliberately (D5): unknown fields must fail loudly with 422. Don't "fix" that into `extra="ignore"`.
-- Servers read env config at **import time** (module-level `os.getenv`). Tests pin env in `impl/tests/_bootstrap.py` *before* any server import — that file is shared by `conftest.py` and `update_snapshots.py`, so keep the pinned values in sync with the servers' documented defaults.
-- Core request vocabulary: `text`, `audio_base64`, `reference_text`, `language`, `seed` (`CORE_FIELDS`). Core response: `audio_base64`, `sample_rate`, `seed`, `time_used`, `rtf` plus per-server extras (e.g. `fid`). `language` is *not* guaranteed core — check `/capabilities`.
-- The `language` contract (docs/02-language-handling.md): **two-letter lowercase codes** only; null/empty normalizes to `en` at the request boundary (shared helpers in `tts_engine_common.language` — reuse them, don't re-implement). Engines with a different internal format (Qwen3-TTS lowercase names, dots.tts uppercase codes) map codes at their own server; auto-detection is exposed as the special value `auto`. This is why `schema_version` is 2 — don't "fix" servers back to accepting names/free-form.
-- Three distinct output rates: 24 kHz (Chatterbox, OmniVoice, Qwen3-TTS, Qwen3-TTS MLX, faster-qwen3-tts, Breeze TTS 2), **48 kHz** (dots.tts, LuxTTS), 22.05 kHz (IndexTTS). dots.tts auto-selects CUDA/CPU (no device env var); its snapshot's `device` field is machine-dependent and the test deliberately compares everything *except* `device`. LuxTTS does take a `LUX_TTS_DEVICE` env var and reports the *configured* device in capabilities (pinned in `_bootstrap.py`), so its snapshot's `device` is deterministic. Don't "fix" a device mismatch in either case.
+The choices an agent reliably "fixes" back into a bug.
+
+1. **The Pydantic `SynthesisRequest` is the source of truth.** `GET
+   /capabilities` is *derived* from it at import time by `build_capabilities()`
+   (D4). Change the model, then regenerate the snapshot — never hand-edit a
+   capabilities doc or snapshot to match a model.
+2. **`extra="forbid"` is deliberate** (D5): unknown fields must fail loudly with
+   422. Don't soften it to `ignore`, and don't soften validation to avoid a big
+   error body — the 422 redactor handles the size problem.
+3. **Servers read env config at import time** (module-level `os.getenv`), so
+   tests pin env in `impl/tests/_bootstrap.py` *before* any server import. That
+   file is shared by `conftest.py` and `update_snapshots.py`; keep the pinned
+   values in sync with the servers' documented defaults.
+4. **Two version numbers, deliberately independent** (`tts_engine_common.core`).
+   `RELEASE_VERSION` (str) is the release line: reported in every `/health` and
+   in `FastAPI(version=...)`; bumped at the *start* of a release cycle in the
+   same commit as the README changelog placeholder, matching the README heading
+   and the git tag (tags have no `v` prefix). `SCHEMA_VERSION` (int) is the
+   client-contract version, advertised only as `schema_version` in
+   `/capabilities` and hard-gated by `speak.py`; bump it **only** on breaking
+   contract changes (docs/01 §3.5), never for a new engine or additive param.
+   The `tts-engine-common` package version is a third, unrelated number.
+   Workflow: the `version-bump` skill. Test: `test_versioning_contract.py`.
+5. **`/health` models subclass `CoreHealthResponse`**, overriding/adding only
+   `serverType` (`Literal`) and the config-bound `model`/`device`. Never
+   hand-roll a `HealthResponse` from `BaseModel` or re-declare `status`/`version`.
+
+## Shared mechanism, local shape
+
+The repo's recurring failure mode is fifteen servers each hand-rolling the same
+helper and only one learning the edge case. These live once in
+`tts_engine_common`; a server may adapt its engine's *shape*, never own a copy.
+Each bullet is pinned by an identity check in the named test.
+
+- **422 bodies** — register `add_validation_error_handler(app)` one line next to
+  the app. Inputs are **redacted, not rewritten**: `*audio_base64` inputs are
+  counted, other long strings previewed, body dicts walked; `loc`/`msg`/`type`/
+  `ctx` untouched. Not a `SCHEMA_VERSION` bump. `test_error_contract.py`.
+- **Output WAV** — `numpy_to_wav_bytes(audio, sample_rate)` (D9). No server may
+  `sf.write(...)` its own output WAV; a `*_to_wav_bytes` helper may stay as the
+  engine-shape hop to a 1-D float numpy array, but it must delegate. Wiring:
+  `test_audio_contract.py`; arithmetic: `tts-engine-common/tests/test_audio.py`.
+- **Request id** — `fid = new_request_id()` is the **first statement** of every
+  `synthesize()`, and that same string prefixes every log line the request writes
+  (`"[{}] "`, `fid` as first arg — including in request-scoped helpers, which
+  take `fid` as a parameter), the response's `fid` extra, and the `[fid <fid>]`
+  suffix on every 500 `detail`. Servers must not `import uuid` at all. 422s
+  carry no id, nor does the global `Exception` handler; an engine with its own
+  request ids gets *ours*. `test_request_id_contract.py`.
+- **Language** — two-letter lowercase codes only; null/empty normalizes to `en`
+  at the request boundary via the shared helpers; engines with another internal
+  format map codes at their own server; auto-detection is the value `auto`.
+  Enum fields must build their `Literal` with `canonical_language_literal()` and
+  feed `build_capabilities`' `languages=` through `canonical_language_codes()` —
+  **never** a hand-rolled `Literal[tuple(...)]`: CPython hashes `Literal` by the
+  frozenset of its args, so pydantic's core-schema cache gives every model with
+  the same code set the first-built schema, silently reordering another server's
+  advertised enum (see the `canonical_language_codes()` docstring).
+  `test_language_contract.py`, docs/02.
+- **Device strings** — the *grammar* is shared, the *probing* is not (D8, docs/01
+  §5.1). A server with a `<PREFIX>_DEVICE` knob declares its posture as data:
+  `DEVICE_ENV`, `DEVICE_SETTING` (raw value; input to the parser only),
+  `DEVICE_FAMILIES` (that engine's own grammar, never our opinion),
+  `DEVICE_ALLOW_INDEX`, `DEVICE_SPEC = parse_device(...)` (import-time,
+  torch-free), and `DEVICE = DEVICE_SPEC.requested` as the one string handed to
+  the engine, `/health` and `/capabilities`. No knob ⇒ `DEVICE_ENV = None` (a
+  bare `pass` fails the test). The CUDA *existence* check
+  (`require_cuda_available(spec)`) runs at **model-load time, before the
+  checkpoint load**, never at import (see docs/01 §5.1 for why). Capabilities
+  echo the *parsed* configured string, never the raw env value; an unavailable
+  device is a startup error, never a silent rewrite. `test_device_contract.py`.
+- **Payload valve** — `tts_engine_common.MAX_AUDIO_B64_CHARS` is the only copy of
+  the number; a server aliases it as `MAX_AUDIO_B64_LEN` and never re-types the
+  literal, and every `*audio_base64` field carries `max_length=`. The comment
+  beside the alias must open with "Sanity valve for the request payload" and
+  state a duration claim **naming its own sample rate** (`~156 s of 24 kHz`) that
+  actually divides (`pcm_seconds_for_b64_chars()`).
+  `test_payload_cap_contract.py` checks the wording *and* the arithmetic.
+
+## Cross-server conventions
+
+- **Locks**: any engine that mutates shared state during generation (KV/prompt
+  caches, flags flipped on a vocoder, `torch.compile`d functions,
+  `@torch.inference_mode()`, non-thread-safe samplers) is serialized behind a
+  per-server `_synthesis_lock`; seeding, staging, and any guard that reads
+  mutable engine state happen **inside** it.
+- **Reference clips**: if the engine caches an encoded prompt per path, stage the
+  clip as a content-hashed (SHA-256) temp file and **keep** it (deletion races a
+  queued request for the same clip; wiping the staging dir reclaims disk only). A
+  one-shot engine gets a UUID-named temp file deleted per request, even on
+  failure. Engines that demand a file path get one written; engines that accept
+  `(samples, rate)` stay in-memory.
+- **`languages: null`** in capabilities is the docs/02 *no-support* case: the
+  server accepts any well-formed two-letter code but does not forward it. Don't
+  "fix" it into a fake enum.
+- **`seed` honesty**: echo what the engine actually honoured — where it retries
+  with an incremented seed, the response carries the engine's
+  `last_successful_seed`, not the requested one. Document near-exact CUDA
+  reproducibility as such; never promise bit-exact GPU output.
 
 ## Test gotchas
 
-- `impl/tests/stubs/` provides import-only stand-ins for `torch`, `numpy`, `soundfile`, `loguru`, and each engine package. Stubs are appended to `sys.path` **last**, so real installed packages always win on a GPU box.
-- The stub `numpy` must satisfy pytest's own introspection (`isscalar`, `bool_`, `ndarray`, `asarray`). If a cross-suite run dies with `AttributeError: module 'numpy' has no attribute ...`, see the comment in `stubs/numpy/__init__.py`.
-- Pydantic v2 lax mode coerces `"yes"`/`"true"`/`"1"` to booleans — boolean-rejection tests must use values that are *not* coercible.
-- `impl/tests/test_language_contract.py` asserts the shared docs/02 language contract once across *all* servers (null/empty → `en`, 422 for garbage/uppercase/names/non-strings, `auto` per declaration, capabilities default). A new server must be added to its `SERVERS` list; per-server suites keep only engine-specific language tests.
-- The suite covers the HTTP surface (capabilities, health, validation, 400/422 pre-flight, and — for Qwen3-TTS MLX and Breeze TTS 2 — the no-audio-output 500 path (stubbed empty generator). Actual synthesis is **not** tested (it needs a real model + GPU); the `/synthesize` success path is exercised where a test installs a fake model: faster-qwen3-tts (`impl/tests/test_server_fasterQwen3TTS.py`) pins argument forwarding to `generate_voice_clone`, and Breeze TTS 2 (`impl/tests/test_server_breezeBlue.py`) pins the request dict, template selection, guidance kwargs, and seed/request-id forwarding to the streaming runtime.
+- `impl/tests/stubs/` are **import-only** stand-ins, appended to `sys.path`
+  *last* so real packages win on a GPU box. The `soundfile` stub does `info()`
+  (real WAV headers) but `read()`/`write()` raise — self-skip any test needing a
+  real encode. `transformers` is stubbed because Audio8 has **no engine package**
+  (its model code ships inside the checkpoint, loaded via `AutoModel`).
+- Pydantic v2 lax mode coerces `"yes"`/`"true"`/`"1"` to booleans — boolean
+  rejection tests must use values that are *not* coercible.
+- Some snapshots record the `device` observed on the generating machine (dots.tts,
+  IndexTTS and KittenTTS auto-select); those tests compare everything **except**
+  `device`. That is intentional — don't "fix" the mismatch.
+- Stub↔engine mirroring is documented at each stub's declaration site
+  (`stubs/ming_tiny/task_protocol.py` vs the vendor's `FORMAL_*`,
+  `stubs/pocket_tts/default_parameters.py` vs the custom-config fallback). If the
+  vendor changes, regenerate the stub *and* the snapshot.
+- If a cross-suite run dies with `AttributeError: module 'numpy' has no
+  attribute ...`, read the comment in `stubs/numpy/__init__.py`.
+- The suite covers the HTTP surface plus wherever a fake model stands in for the
+  200 path; actual synthesis is not tested. Inventory: `impl/README.md` §Tests.
 
-## Per-engine quirks
+## Where things live
 
-- **Chatterbox** — no `reference_text` field (deliberate; it conditions on audio only). Only the first 10 s of the reference are used. Output is PerTh-watermarked by the library.
-- **OmniVoice** — omitting `reference_text` triggers on-the-fly Whisper transcription; the first such request pays the ASR model load. References over 20 s are trimmed at the largest silence gap.
-- **Qwen3-TTS** — `language` takes two-letter codes (`en`, `zh`) or `auto`; the server maps codes to the engine's lowercase *names* internally (`en` → `english`). Omitting `reference_text` transparently enables speaker-embedding-only mode.
-- **faster-qwen3-tts** — CUDA-only fork of Qwen3-TTS (`FASTER_QWEN3TTS_DEVICE` must start with `cuda`; the engine has no CPU/MPS backend). `xvec_only` (default `true` — deliberately out of step with the engine's ICL library default; our testing found x-vector the more consistent voice for streaming, don't "fix" it back) is x-vector mode: `reference_text` is ignored and the voice is consistent across requests (the sentence-streaming mode); `xvec_only=false` is ICL mode, where `reference_text` is **required** (422 without it — do not add an automatic x-vector fallback) and the voice can vary between requests (fresh random seed per request by default). `language` takes two-letter codes or `auto`; the server maps codes to the engine's lowercase *names*. The engine caches the encoded voice prompt per (file path, transcript), so the temp prompt file is content-hashed (SHA-256) rather than UUID-named **and kept on disk** — per-request deletion would race with a concurrent request for the same clip still queued on the synthesis lock (staging happens before the lock is taken); wipe the staging directory to reclaim space. Synthesis is serialized with a lock: the engine replays captured CUDA graphs (static buffers, not re-entrant) and keeps a shared prompt cache.
-- **Qwen3-TTS MLX** — Apple-Silicon/MLX backend using `mlx-audio`. ICL voice cloning only: `reference_text` is **required** (422 without it — do not add an implicit speaker-embedding fallback at the server boundary). `language` takes two-letter codes or `auto`; the server maps codes to the engine's lowercase names internally. `seed` is meaningful and is applied with `mx.random.seed()` before generation
-- **dots.tts** — the runtime demands a file path for prompt audio, so the server writes a temp file; reference transcript is optional. `language` takes two-letter codes or `auto`; the server maps them to the engine's uppercase codes / `auto_detect` internally.
-- **IndexTTS-2.5** — 22.05 kHz output. No `reference_text` field (conditions on audio alone; first 15 s hard cut). Reference clips are staged as content-hashed (SHA-256) temp files that are **kept** — the model caches conditioning per path; wipe the staging dir to reclaim space. Emotion via at most one of `emotion_audio_base64` / `emotion_vector` (8 components) / `emotion_text` (needs `INDEXTTS_USE_QWEN_EMO=1`). `language` restricted to the five advertised codes (anything else 422s); no `auto`. `seed` is best-effort (no engine seed parameter).
-- **LuxTTS** — 48 kHz output. Imports as **`zipvoice`** (stub dir `stubs/zipvoice/`; the package is a git repo, not on PyPI). No `reference_text` field (deliberate; the engine *always* transcribes the reference with Whisper — openai/whisper-base on GPU, whisper-tiny on CPU — so every request pays the ASR cost; the ASR model loads once at startup). No `language` forwarding: the engine has no language parameter (tokenizer auto-detects en/zh per segment, other scripts dropped), so the server accepts any two-letter code but does not forward it, and capabilities advertise `languages: null` — the no-support case of docs/02. `seed` is meaningful (solver initial noise from the PyTorch RNG; seed via `seed_everything` inside the synthesis lock) — reproducibility is bit-exact on CPU and near-exact (~1e-7 differences) on CUDA because of non-deterministic GPU kernels; don't "fix" the docstrings to claim bit-exact GPU output. The runtime demands a file path for prompt audio; the reference is one-shot (no engine prompt cache), so the temp file is deleted per request. Synthesis is serialized with a lock: `generate_speech()` mutates the shared vocoder's `return_48k` flag in place. `t_shift` must be > 0 (the solver's timestep schedule degenerates at 0).
-- **VoxCPM** — 48 kHz output (with dots.tts and LuxTTS). 2B-parameter tokenizer-free TTS with three modes: **voice design** (no reference audio; the voice is described in parentheses at the start of `text`), **controllable cloning** (reference audio only), and **ultimate cloning** (reference audio + `reference_text`; the server passes the clip as both prompt and reference audio, so the model treats the clip as a spoken prefix and continues from it). `reference_audio` is *optional* (unlike most engines — voice design needs no clip); `reference_text` **requires** `audio_base64` (a cross-field validator 422s without it — a transcript with no clip is a client error, not a mode switch; don't "fix" it into a silent voice-design fallback). Cloning needs a VoxCPM2 checkpoint: the engine rejects `reference_wav_path` on VoxCPM1 models, and VoxCPM1 outputs 16 kHz — the response `sample_rate` is read from the loaded model (`model.tts_model.sample_rate`), not a constant, so a 1.x checkpoint via `VOXCPM_MODEL` at least self-corrects in the response (the capabilities doc is derived at import time and still says 48000). No `language` forwarding: the engine has no language parameter (auto-detects from text, 30 languages), so the server accepts any well-formed two-letter code but does not forward it, and capabilities advertise `languages: null`. `seed` is meaningful: `seed_everything()` plus the engine's own `torch.manual_seed` inside the synthesis lock; the response echoes the engine's `last_successful_seed` (read under the same lock), not the requested seed — `retry_badcase` (default on) increments the seed across retries, so echoing the request's seed would be a lie; bit-exact on CPU, near-exact on CUDA. The ZipEnhancer denoiser is deliberately *not* exposed (`load_denoiser=False` is hard-coded — no env var, no request field; a parameter that can never work is worse than none). `VOXCPM_DEVICE` accepts the engine's full grammar (`auto`, `cpu`, `mps`, `cuda`, `cuda:<index>`): the import-time check validates the grammar, the engine checks availability at load; `VOXCPM_MPS_DTYPE` is import-time-validated to fail fast. The runtime demands a file path for reference audio, so the server writes a UUID-named temp file, deleted per request (one-shot engine, no path-keyed cache). Synthesis is serialized with a lock: KV caches are mutated in place, `torch.compile`d functions are not re-entrant, and `@torch.inference_mode()` contexts are thread-affine.
-- **Breeze TTS 2** — CUDA-only (the streaming runtime hard-rejects non-CUDA devices; `BREEZEBLUE_DEVICE` must start with `cuda`). The engine is a plain git repo (no packaging), so the server imports its `breeze_infer`/`models` packages only when the repo root is on `PYTHONPATH` — run `PYTHONPATH=. python ../tts-serve/impl/server_breezeBlue.py` from the repo root; the server's guarded import converts the missing-package case into an actionable startup message. The checkpoint must be a *local directory*: the engine downloads the backbone/text tokenizer from HuggingFace but reads the bundled `audio_tokenizer/` subdirectory from disk, so `BREEZEBLUE_MODEL` should point at a `huggingface-cli download BreezeBlue/breeze-tts-2 --local-dir ...` result. Voice clone and voice direction only — the engine's voice-design mode is deliberately *not* exposed (client does not support it), so `audio_base64` **and** `reference_text` (the exact transcript) are both required; omitting either is a 422, not a mode switch. An optional `instruction` switches to voice direction (same speaker, steered delivery) and is stripped before the engine call; `cfg_scale` (default 1.0, README recommends 4) is the CFG strength (finite and > 0 — `+inf` is rejected by a validator, mirroring the engine CLI); a non-default value **requires** `instruction` (422 without it — the CFG branch only exists on the voice-direction template, so the engine would 500 the combination otherwise; don't "fix" it back into a silent clone-mode default). No `language` forwarding: the engine auto-detects English/Chinese from text, so capabilities advertise `languages: null` (docs/02 no-support case). `seed` is meaningful: the process RNG is re-seeded per request and the engine re-seeds PyTorch at the start of sampling; near-exact on CUDA (non-deterministic kernels), so don't promise bit-exact GPU output. The runtime demands a file path for reference audio and re-encodes each request (no path-keyed cache), so the temp file is deleted per request. Synthesis is serialized with a lock: the streaming runtime mutates shared KV/codec state in place and the engine's own API is single-request behind a lock. `BREEZEBLUE_FAST_ALL=1` enables the CUDA-graph fast path (one-time warmup from the engine repo's `configs/fast.json`, located relative to the `models` package; import-time check fails fast if it's missing; ~14.4 GiB vs ~7.7 GiB eager).
+Put a fact in **one** place, preferring the place nearest the code it describes:
+
+| Kind of fact | Home |
+| --- | --- |
+| Installing/running/configuring one engine; its modes, limits, gotchas | `impl/server_<name>.md` |
+| Cross-engine comparison (rate, required fields, `language` support) | `impl/README.md` |
+| A binding design decision (D1–D10) and its alternatives | `docs/01-server-generification.md` |
+| The `language` contract | `docs/02-language-handling.md` |
+| The client CLI | `docs/03-speak-script.md` |
+| `envs/` and `tools/serve.py` | `docs/04-engine-environments.md` |
+| Why a cross-server test exists, bug history included | that test module's docstring |
+| Measured numbers (VRAM, RTF, timings) | the per-engine doc, or a GPU-box ticket |
+| Release-to-release changes | `README.md` changelog |
+| Steps for a recurring task | `.agents/skills/` (`new-tts-engine`, `version-bump`) |
+
+**Before adding here**: if a paragraph says *what happened*, it belongs in a
+ticket or a docstring; if it says *what the code does*, it belongs beside the
+code. Only "what a future agent must do differently" qualifies. This file is
+loaded into every agent's context, so it has a budget: keep it under ~15 KB, and
+treat any single bullet passing ~12 lines as a sign that it has become
+documentation rather than instruction — move the detail to `docs/` and leave the
+rule plus a pointer. Prefer a pointer over a paragraph.
 
 ## Adding a new engine
 
-Copy the existing pattern: `impl/server_<name>.py` (config + deps in the module docstring, `extra="forbid"` request model, capabilities derived at import) + `impl/tests/test_server_<name>.py` + a snapshot generated by `update_snapshots.py`. See `impl/README.md` for the current parameter table and `docs/00-project-overview.md` Goal 3 for the intended workflow. In OpenCode, the `new-tts-engine` skill (`.agents/skills/new-tts-engine/SKILL.md`, registered via `opencode.json` `skills.paths`) walks through the full workflow including the test stub.
+Copy the pattern: `impl/server_<name>.py` (config + deps in the module
+docstring, `extra="forbid"` request model, capabilities derived at import) +
+`impl/server_<name>.md` + `impl/tests/test_server_<name>.py` + an import-only
+stub in `impl/tests/stubs/` + a snapshot from `update_snapshots.py`. The
+`new-tts-engine` skill walks the whole workflow.
+
+Then **register it** — an engine that skips this passes its own suite while
+covered by none of the contract tests:
+
+- `SERVERS` in `impl/tests/test_language_contract.py`; `SERVER_MODULES` in
+  `test_versioning_contract.py`, `test_device_contract.py`,
+  `test_error_contract.py`, `test_audio_contract.py`, `test_request_id_contract.py`
+- All six carry `test_registeredServersCoverEveryImplServerScript`, backed by
+  `assertRegistryCoversEveryServerScript()` in `impl/tests/helpers.py` — a
+  missed registration fails loudly in the file that has it.
+- `test_constant_contract.py` and `test_payload_cap_contract.py` need nothing:
+  they scan every script with `serverScriptStems()`.
+- Pin its env in `impl/tests/_bootstrap.py`, add it to the `impl/README.md`
+  engine notes, and document its `language` code→engine mapping in its own
+  `impl/server_<name>.md` (docs/02's table is a historical migration table).
+
+There is no parameter table in this repo to keep in sync — `GET
+/capabilities` *is* the parameter documentation (rule 1). See
+`docs/00-project-overview.md` Goal 3 for the intended workflow.

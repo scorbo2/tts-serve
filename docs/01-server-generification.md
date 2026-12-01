@@ -18,6 +18,9 @@ Clients: `speak.py` example command-line script (bundled in this repo), `TalkWit
 | D5 | **`extra="forbid"` on all request models.** | Pydantic's default silently *drops* unknown fields — i.e., sending `exaggeration` to the OmniVoice server vanishes without a trace. We want loud 422s that name the offending field. |
 | D6 | **Client renders engine-specific options generically from metadata** (number→slider, enum→select, …). Zero per-engine UI code. | This is the actual fix for "impossible to slot unique features into the UI." |
 | D7 | **Shared package `tts-engine-common`** (pure fastapi + pydantic, no torch) installed into all four servers. | Kills the copy-paste divergence that produced the OmniVoice-paste bugs. One version, independently testable. |
+| D8 *(amended 2026-11-14)* | **Device-string grammar is shared; device probing is not.** `tts_engine_common.devices.parse_device()` validates `<family>` / `<family>:<index>` at import time; the `torch.cuda` availability/ordinal check stays in each server and runs at model-load time. | Twelve servers hand-rolled the same grammar three different ways, and none checked that an accepted `cuda:<index>` exists — a typo or an out-of-range GPU index bought a multi-GB checkpoint download before a C++ assert. Grammar needs no torch (D7); probing does. §5.1. |
+| D9 *(added 2026-11-28)* | **The output WAV encoder is shared** (`tts_engine_common.audio.numpy_to_wav_bytes`); the engine-specific tensor → numpy hop stays in each server. NumPy/soundfile are imported *inside* the function bodies, so importing the package still needs neither. | Fifteen servers carried fifteen copies of "clip to [-1, 1], hand to soundfile", and exactly one of them had learned that `np.clip(nan)` is still `nan` and that libsndfile writes non-finite floats at digital full scale — so fourteen servers shipped a codec hiccup as full-scale clicks. Same disease as D7/D8: share the mechanism, keep the shape local. §5.2. |
+| D10 *(added 2026-11-28)* | **The `fid` is minted at request entry** (`tts_engine_common.new_request_id()`, first statement of `synthesize()`), prefixes every log line that request writes, and closes every 500 detail it raises. | Fifteen servers minted the id in the `SynthesisResponse(...)` call at the end, so under concurrency the `Synthesizing:` / `Synthesis complete:` blocks were unattributable and a 500 named no request. Minting is the whole fix; the contract test pins the ordering. §5.3. |
 
 ---
 
@@ -63,7 +66,7 @@ The only fields the app may *assume* exist:
 
 *The `language` row above is superseded by [docs/02-language-handling.md](02-language-handling.md): two-letter lowercase codes, null/empty → `en`, the `auto` sentinel where supported, `schema_version` 2.*
 
-Response core (already near-uniform across servers; **freeze it**): `audio_base64`, `sample_rate`, `seed` (echoed), `time_used`, `rtf`, plus engine extras (e.g. `fid`).
+Response core (already near-uniform across servers; **freeze it**): `audio_base64`, `sample_rate`, `seed` (echoed), `time_used`, `rtf`, plus engine extras (`fid` — minted at request entry, see §5.3 — and e.g. `num_steps`, `finished`, `stopped`).
 
 Note the deliberately small core: `language` is *not* core (Chatterbox Turbo/Nano are English-only), `seed` is *not* core (declare it, don't assume it). The app must treat everything beyond `text` as "render if advertised."
 
@@ -105,6 +108,40 @@ class SynthesisRequest(BaseModel):
 ```
 
 Consequence: a field the engine doesn't know → `422` naming the field. **Pre-work:** audit existing app payloads for fields already being silently dropped today (expected: none, since the app renders from the same LCM — but verify, because this is the one change with teeth).
+
+#### 3.4.1 Loud, but not loquacious: 422 bodies are redacted (issue #78)
+
+Strictness has a billing side. Pydantic v2 attaches the *submitted input* to
+every validation error, and for `missing`, `extra_forbidden` and model
+(cross-field) errors that input is the **entire request body** — which on these
+servers routinely means a multi-megabyte base64 voice clip. Measured before the
+fix: a 9,066,706-byte request rejected for a typo returned a 9,066,923-byte
+response re-transmitting the user's reference recording.
+
+So D5 stands unchanged (typos still 422, still named), and the response side is
+redacted once, in the shared package:
+
+```python
+# impl/server_<engine>.py, next to the app construction
+from tts_engine_common import add_validation_error_handler
+
+add_validation_error_handler(app)   # replaces FastAPI's echoing 422 handler
+```
+
+Policy: `audio_base64` / `*_audio_base64` inputs are counted, never echoed
+(`<3840060 chars omitted>`); other oversized strings get a 200-char preview that
+states the real length; dict/list inputs are *walked* (a clip inside a body echo
+is the case a name-only check misses); `inf`/`nan` are spelled out (Starlette
+cannot serialize them, which turned a client's 422 into a server 500); and the
+error list is capped at 100 with a `too_many_errors` note. `loc`, `msg`, `type`
+and `ctx` are never touched — a 422 that cannot be acted on pushes clients back
+to guessing at the schema.
+
+`impl/tests/test_error_contract.py` asserts all of this against every registered
+server, including that each app's `RequestValidationError` slot holds *the*
+shared handler (which is why the handler is a single module-level function
+rather than a per-app closure). Do **not** add a `schema_version` bump for this:
+the request vocabulary is unchanged and only error-body `input` values shrank.
 
 ### 3.5 Versioning & forward compatibility
 
@@ -228,6 +265,7 @@ tts-engine-common/
     models.py            # ParamSpec, Capabilities, ReferenceAudioSpec
     derive.py            # build_capabilities(), JSON-schema normalizer
     route.py             # capabilities_endpoint(doc) -> FastAPI route factory
+    errors.py            # add_validation_error_handler(app) — redacted 422 bodies
     core.py              # CORE_FIELDS = {"text", "audio_base64", "language", "seed"}
   tests/
     test_derive.py       # mapping table tests (incl. anyOf-optional, enum, bounds)
@@ -330,6 +368,191 @@ CAPABILITIES = build_capabilities(
 app.add_api_route("/capabilities", capabilities_endpoint(CAPABILITIES),
                   methods=["GET"], tags=["System"])
 ```
+
+### 5.1 Device strings: one grammar, probing stays local (D8)
+
+Twelve servers read a `<PREFIX>_DEVICE` env var, and between them hand-rolled
+three different grammars (`startswith("cuda")`, tuple membership, a full regex);
+only the regex camp checked the string properly. Four accepted `cuda:<index>`,
+eight rejected it, and no server checked that the index it accepted actually
+exists — so `AUDIO8_TTS_DEVICE=cuda:9` downloaded 6.8 GB of weights before
+FlashAttention threw a C++ `device_name` assert, and `BREEZEBLUE_DEVICE=cuda:5`
+passed the server's `startswith("cuda")` and died inside the engine. The two
+failure classes are independent, and D8 keeps them independent:
+
+- **Grammar** (does the string *name a device*?) needs no torch, no GPU, no
+  engine — so it lives in `tts_engine_common.devices` and runs at import.
+- **Availability** (does that device *exist*?) needs torch — so it stays in the
+  server, per D7. The shared helper takes the probes as arguments
+  (`is_available`, `device_count`) and short-circuits for non-CUDA families, so
+  a CPU-only box never imports torch just to be told `cpu` is fine.
+
+Every server declares its device surface as data next to its other env config:
+
+```python
+DEVICE_ENV         = "QWEN3TTS_DEVICE"      # None for engines with no knob at all
+DEVICE_SETTING     = os.getenv(DEVICE_ENV, "cuda")   # input to the parser only
+DEVICE_FAMILIES    = ("cuda", "mps", "cpu") # this engine's own device grammar
+DEVICE_ALLOW_INDEX = True                   # `<family>:<index>` accepted?
+DEVICE_SPEC        = parse_device(DEVICE_SETTING, env_var=DEVICE_ENV,
+                                  families=DEVICE_FAMILIES)
+# capabilities/health and the engine call all read DEVICE -- the parsed
+# spelling of what the operator asked for, never the raw env value:
+DEVICE = DEVICE_SPEC.requested
+
+def _check_device_available() -> None:
+    """Existence check; called at model-load time, before the checkpoint load."""
+    require_cuda_available(DEVICE_SPEC, env_var=DEVICE_ENV,
+                           is_available=torch.cuda.is_available,
+                           device_count=torch.cuda.device_count)
+```
+
+(`require_cuda_available` takes the probes as callables rather than importing
+torch — that is how a torch-free package asks a torch question, and how a test
+pins a fake GPU count without a GPU. The grammar also refuses an index on a
+family that has none: `cpu:0` and `mps:0` are grammar errors here, not a torch
+surprise halfway through a model load. And note which string the servers use
+afterwards: `DEVICE`, the parsed one. Stripping whitespace is deliberate —
+env files and shell quoting produce it — so validating `"cuda"` while handing
+`" cuda "` to `device_map=` would put the failure back inside the model load,
+with a message blaming the engine for the shell's typo.)
+
+Two flags keep the exceptions in the open instead of in twelve separate opinions:
+
+- `DEVICE_ENGINE_RESOLVES = True` marks the servers that deliberately do **not**
+  probe (`chatterbox`, `luxtts`): their engines test availability themselves —
+  LuxTTS falls back `cuda` → `mps` → `cpu` on its own — and a server-side guard
+  would turn a working fallback into a startup crash.
+- `DEVICE_ALLOW_INDEX = False` marks the three servers that refuse `cuda:1`
+  (`chatterbox`, `luxtts`, `kittentts`): the engine behind them treats the
+  device as a family string and would otherwise mis-run an index silently. This
+  is vendored-code evidence, not caution — LuxTTS's loader does
+  `params.device = torch.device(device, 0)` (model pinned to GPU 0, Whisper
+  handed the raw string), and KittenTTS's `speaker.py` opens
+  `if self.device != "cuda": return "cpu"` (so `cuda:1` means "run the
+  transcriber on CPU"). `CUDA_VISIBLE_DEVICES` is the supported way to pick a
+  GPU for those three, and each server's docstring and `.md` say so.
+
+Both flags are capability-as-data so `impl/tests/test_device_contract.py` can
+tell a deliberate exception from an oversight.
+
+The order of the two checks matters. The grammar runs at import: a typo is
+reported before any weight download, and `/capabilities` on a CPU-only box keeps
+answering. The probe runs at model-load: the pinned test env (`_bootstrap.py`
+pins `*_DEVICE=cuda` against a stub torch that reports no GPU) still gets a 200
+from `/capabilities`. Both happen **before** the checkpoint load — that is the
+whole point.
+
+### 5.2 Output encoding: one WAV encoder, fifteen servers (D9)
+
+Every server ends `/synthesize` the same way: turn the engine's float waveform
+into 16-bit PCM WAV bytes and base64 them. That was copy-pasted fifteen times,
+and the copies had already drifted — twelve were identical, IndexTTS's did not
+clamp at all (it clamped upstream instead), and only Audio8 had been measured.
+
+The measurement is the reason for the hoist. A clip is **not** a sanitise:
+
+```python
+np.clip(np.array([float("nan"), float("inf"), 1.5]), -1.0, 1.0)
+# array([nan, inf, 1.0])   <- the NaN and the infinity sailed straight through
+```
+
+and libsndfile writes non-finite floats at digital full scale (measured on a GPU
+box: `nan → -32768`, `+inf → +32767`). One NaN from a decoder therefore reached
+the client as a pair of maximum-volume clicks — and on fourteen of the fifteen
+servers, the `np.clip` in the encoder looked like a guard while doing nothing.
+
+The mechanism now lives once in `tts_engine_common.audio`:
+
+```python
+# tts_engine_common.audio  (imported by every server)
+def sanitize_audio_samples(samples):      # NaN -> silence, ±inf -> ±1, then clamp
+def numpy_to_wav_bytes(audio_array, sample_rate) -> bytes:   # sanitize + PCM_16 WAV
+```
+
+and each server keeps only the part that needs its engine's libraries:
+
+```python
+# the ordinary case: the engine already handed back a numpy array
+audio_bytes = numpy_to_wav_bytes(audio_array, sample_rate)
+
+# dots.tts keeps a one-line adapter, because torch is not welcome in this package
+def _tensor_to_wav_bytes(audio_tensor: torch.Tensor, sample_rate: int) -> bytes:
+    return numpy_to_wav_bytes(audio_tensor.float().cpu().squeeze().numpy(), sample_rate)
+```
+
+**How this squares with D7 ("no engine deps, installs light").** It does not
+argue with it, it routes around it: `audio.py` imports NumPy and soundfile
+*inside* the function bodies, so `import tts_engine_common` still works on a
+box with neither installed — only a server that is answering a real synthesis
+request needs them (every server installs soundfile already; NumPy arrives with
+torch). `pyproject.toml` declares them as the optional `audio` extra so the
+relationship is honest, and `tts-engine-common/tests/test_audio.py` probes the
+claim in a subprocess with both libraries blocked.
+
+`impl/tests/test_audio_contract.py` keeps all fifteen servers wired: the name a
+server encodes with must *be* the shared function (identity — the same trick the
+422 handler uses, see §3.4.1), the server must actually call it, no server may
+`sf.write(...)` its own WAV, and any `*_to_wav_bytes` helper it keeps (dots.tts's
+adapter) must delegate. The encoder's arithmetic is tested where it lives,
+against real NumPy and libsndfile, in `tts-engine-common/tests/test_audio.py`.
+
+### 5.3 Request identity: one `fid` per request, minted at entry (D10)
+
+Every server's response has always carried a `fid`, and every server minted it
+in the `SynthesisResponse(...)` call — after the generation, after both of its
+own log lines. The servers are sync handlers, so FastAPI runs them on a
+threadpool and four clients in flight produce four *unlabelled*
+`Synthesizing:` / `Synthesis complete:` blocks, in an order nobody can
+reconstruct, and a 500 whose traceback the client cannot see names no request
+at all (issue #82).
+
+The id is now minted on the first line of `synthesize()` and used three ways:
+
+```python
+from tts_engine_common import new_request_id
+
+def synthesize(req: SynthesisRequest) -> SynthesisResponse:
+    fid = new_request_id()                     # 1. before anything can log
+    ...
+    logger.info("[{}] Synthesizing: seed={}, text_len={}", fid, seed, len(req.text))
+    ...
+    logger.info("[{}] Synthesis complete: {:.1f} s wall-clock, ...", fid, time_used)
+    return SynthesisResponse(..., fid=fid, ...)          # 2. the client's copy
+    # except Exception as exc:
+    #     logger.error("[{}] Synthesis failed: {}", fid, exc, exc_info=True)
+    #     raise HTTPException(status_code=500, detail=f"{exc} [fid {fid}]")  # 3.
+```
+
+So the id a client holds, the prefix on every line the request wrote, and the
+suffix of any 500 it caused are one string: `grep "$(the fid I got back)"
+server.log` returns exactly that request's block, including the engine's own
+warnings if the server threads `fid` into its pre-flight helpers (LuxTTS does).
+
+Boundaries, deliberately:
+
+* **422s carry no fid.** A rejected body never reaches the handler, so there is
+  no request id to name; the redacted error list (§3.4.1) is the correlation
+  there. Same for a 400 raised *before* the mint — which no server does any
+  more, since the mint is the first statement.
+* **The global `Exception` handler carries no fid.** It catches what escapes a
+  handler (`/health`, `/capabilities`, or a bug in the handler's own plumbing),
+  and by then the request's id is out of scope. Every 500 raised *inside*
+  `synthesize()` names one, which is what the contract test checks.
+* **Engines with their own request ids keep them, second.** dots.tts's runtime
+  returns a `fid` in its result dict and Breeze TTS 2 takes a `request_id`; both
+  now receive *ours* (Breeze forwards it as the engine's request id, so the
+  engine's log lines correlate too). An engine id that arrives with the result
+  is exactly the thing that could not label the request that caused it.
+
+Not a `SCHEMA_VERSION` bump: `fid` was already in every response, and only its
+provenance changed (plus an additive suffix on 500 details — no client may
+match an error's text against a template anyway).
+`impl/tests/test_request_id_contract.py` pins the whole thing per server: the
+shared minter is imported by identity, the mint precedes every request-scoped
+log line and the response, every request-scoped line opens with `[<fid>]` and
+passes `fid` first, the response echoes the minted id, `uuid` appears in no
+server module, and every 500 detail names the id.
 
 ### 6.2 Port checklist (repeat per engine: OmniVoice, Qwen3-TTS, dots.tts)
 

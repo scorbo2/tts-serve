@@ -56,12 +56,18 @@ from dots_tts.runtime import DotsTtsRuntime
 from dots_tts.utils.util import seed_everything
 from tts_engine_common import (
     DEFAULT_LANGUAGE,
+    CoreHealthResponse,
+    MAX_AUDIO_B64_CHARS,
+    RELEASE_VERSION,
     CoreSynthesisResponse,
+    add_validation_error_handler,
     build_capabilities,
     capabilities_endpoint,
     cleanup_temp,
     decode_base64,
+    new_request_id,
     normalize_language,
+    numpy_to_wav_bytes,
     temp_audio_dir,
     validate_language_code,
     write_temp_audio,
@@ -74,7 +80,11 @@ from tts_engine_common import (
 MODEL_NAME_OR_PATH = os.getenv("DOTS_TTS_MODEL", "rednote-hilab/dots.tts-soar")
 
 # The runtime auto-selects CUDA when available (see DotsTtsRuntime.__init__);
-# mirror its decision for the capabilities document.
+# mirror its decision for the capabilities document.  There is no device knob
+# to validate, and DEVICE_ENV = None is how this server tells the device
+# contract test (impl/tests/test_device_contract.py) that the omission is
+# deliberate rather than forgotten.
+DEVICE_ENV = None
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
 
 # The 48 kHz AudioVAE vocoder; the runtime reads it from the model config at
@@ -87,8 +97,10 @@ SEED_MAX = 1000
 # Heuristic lower bound for usable speaker conditioning.
 MIN_REF_DURATION_S = 2.0
 
-# Sanity valve for the request payload (~2.5 min of 48 kHz audio).
-MAX_AUDIO_B64_LEN = 10_000_000
+# Sanity valve for the request payload: the fleet's MAX_AUDIO_B64_CHARS (10M
+# base64 chars) decodes to ~7.5 MB, which is ~78 s of 48 kHz 16-bit mono (96
+# kB/s).
+MAX_AUDIO_B64_LEN = MAX_AUDIO_B64_CHARS
 
 # ---------------------------------------------------------------------------
 # Pydantic schemas
@@ -192,14 +204,21 @@ class SynthesisRequest(BaseModel):
 class SynthesisResponse(CoreSynthesisResponse):
     """The synthesis result (core fields from tts_engine_common, plus extras)."""
 
-    fid: str = Field(..., description="Request ID (internal).")
+    fid: str = Field(
+        ...,
+        description="Per-request id; prefixes this request's server log "
+        "lines and closes the detail of any 500 it raises.",
+    )
     num_steps: int = Field(..., description="Flow-matching sampling steps used.")
 
 
-class HealthResponse(BaseModel):
-    """Health / readiness check."""
+class HealthResponse(CoreHealthResponse):
+    """The /health core from tts_engine_common, with this engine's serverType.
 
-    status: Literal["ok"] = "ok"
+    model/device pick up the import-time config; version carries the shared
+    RELEASE_VERSION constant — overriding it here is how a server drifts.
+    """
+
     serverType: Literal["dots.tts"] = "dots.tts"
     model: str = MODEL_NAME_OR_PATH
     device: str = DEVICE
@@ -260,7 +279,7 @@ app = FastAPI(
         "get back cloned speech.  Machine-readable parameter metadata at "
         "GET /capabilities."
     ),
-    version="0.2.0",
+    version=RELEASE_VERSION,
     lifespan=lifespan,
 )
 
@@ -271,6 +290,10 @@ app.add_api_route(
     tags=["System"],
     summary="Machine-readable description of the request parameters",
 )
+
+# FastAPI's default 422 echoes the rejected body back -- on a voice-cloning
+# server that body is someone's reference recording (issue #78).
+add_validation_error_handler(app)
 
 # ---------------------------------------------------------------------------
 # Runtime
@@ -365,14 +388,22 @@ def synthesize(req: SynthesisRequest) -> SynthesisResponse:
     The full parameter list is documented at GET /capabilities; the request
     schema mirrors it exactly (same model, no drift).
     """
+    # Minted at entry, not at response time (issue #82): every log line this
+    # request writes is labelled with it, and a 500 can name it.  The runtime
+    # hands back its own id in the result dict, which is exactly the problem:
+    # it exists only once generation is over, so it cannot label the request or
+    # outlive a failure.  Ours is the one in the response body.
+    fid = new_request_id()
+
     runtime = _get_runtime()
 
     # Resolve randomised seed.
     seed = req.seed if req.seed is not None else random.randint(SEED_MIN, SEED_MAX)
 
     logger.info(
-        "Synthesizing: seed={}, steps={}, text_len={}, guidance={:.1f}, "
+        "[{}] Synthesizing: seed={}, steps={}, text_len={}, guidance={:.1f}, "
         "speaker_scale={:.1f}, ode={}, lang={}",
+        fid,
         seed,
         req.num_steps,
         len(req.text),
@@ -417,7 +448,8 @@ def synthesize(req: SynthesisRequest) -> SynthesisResponse:
 
         rtf = result["rtf"]
         logger.info(
-            "Synthesis complete: {:.1f} s wall-clock, rtf={}",
+            "[{}] Synthesis complete: {:.1f} s wall-clock, rtf={}",
+            fid,
             result["time_used"],
             f"{rtf:.3f}" if isinstance(rtf, (int, float)) and math.isfinite(rtf) else "n/a",
         )
@@ -426,15 +458,15 @@ def synthesize(req: SynthesisRequest) -> SynthesisResponse:
             audio_base64=audio_b64,
             sample_rate=result["sample_rate"],
             seed=seed,
-            fid=result["fid"],
+            fid=fid,
             time_used=result["time_used"],
             rtf=result["rtf"],
             num_steps=req.num_steps,
         )
 
     except Exception as exc:
-        logger.error("Synthesis failed: {}", exc, exc_info=True)
-        raise HTTPException(status_code=500, detail=str(exc))
+        logger.error("[{}] Synthesis failed: {}", fid, exc, exc_info=True)
+        raise HTTPException(status_code=500, detail=f"{exc} [fid {fid}]")
     finally:
         # Clean up the temporary prompt audio file.
         cleanup_temp(prompt_audio_path)
@@ -478,18 +510,14 @@ def _check_reference_audio(raw_bytes: bytes) -> None:
 
 
 def _tensor_to_wav_bytes(audio_tensor: torch.Tensor, sample_rate: int) -> bytes:
-    """Convert the runtime's (1, T) float tensor to WAV-encoded bytes (PCM_16)."""
-    buffer = io.BytesIO()
-    # Clip to [-1, 1]: the PCM_16 conversion wraps out-of-range floats instead
-    # of clamping them, which would produce crackling artifacts.
-    sf.write(
-        buffer,
-        torch.clip(audio_tensor.float().cpu().squeeze(), -1.0, 1.0).numpy(),
-        sample_rate,
-        format="WAV",
-        subtype="PCM_16",
-    )
-    return buffer.getvalue()
+    """Hand the runtime's (1, T) float tensor to the shared PCM_16 encoder.
+
+    Only the tensor -> numpy hop lives here (the tensor is on the compute
+    device and torch is not welcome in tts-engine-common).  The sanitising
+    lives with the shared encoder: NaN and inf sail straight through
+    torch.clip too, and libsndfile writes them at digital full scale.
+    """
+    return numpy_to_wav_bytes(audio_tensor.float().cpu().squeeze().numpy(), sample_rate)
 
 
 # ---------------------------------------------------------------------------

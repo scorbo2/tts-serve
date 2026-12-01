@@ -36,8 +36,11 @@ Configuration (environment variables):
     VOXCPM_DEVICE      Device to load the model on: 'auto' (engine picks --
                         CUDA preferred, then MPS, then CPU), 'cuda',
                         'cuda:<index>', 'mps', or 'cpu'.  Default: cuda.  The
-                        grammar is checked at import time; an explicit device
-                        that is unavailable fails at model load.
+                        shared grammar (docs/01 D8) is checked at import time;
+                        a CUDA request this box cannot serve (no CUDA at all,
+                        or an index past the last GPU) fails at model load --
+                        before the checkpoint is downloaded, never partway
+                        through it.
     VOXCPM_MPS_DTYPE   Override dtype for MPS only.  The engine forces
                        float32 on MPS by default because bfloat16/float16
                        cause numerical drift that breaks the diffusion loop.
@@ -65,10 +68,8 @@ import io
 import inspect
 import os
 import random
-import re
 import threading
 import time
-import uuid
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import Literal
@@ -98,13 +99,21 @@ except AttributeError:
 
 from tts_engine_common import (
     DEFAULT_LANGUAGE,
+    CoreHealthResponse,
+    MAX_AUDIO_B64_CHARS,
+    RELEASE_VERSION,
     CoreSynthesisResponse,
+    add_validation_error_handler,
     build_capabilities,
     capabilities_endpoint,
     cleanup_temp,
     compute_rtf,
     decode_base64,
+    new_request_id,
     normalize_language,
+    numpy_to_wav_bytes,
+    parse_device,
+    require_cuda_available,
     temp_audio_dir,
     validate_language_code,
     write_temp_audio,
@@ -115,7 +124,8 @@ from tts_engine_common import (
 # ---------------------------------------------------------------------------
 
 MODEL_NAME_OR_PATH = os.getenv("VOXCPM_MODEL", "openbmb/VoxCPM2")
-DEVICE = os.getenv("VOXCPM_DEVICE", "cuda")
+DEVICE_ENV = "VOXCPM_DEVICE"
+DEVICE_SETTING = os.getenv(DEVICE_ENV, "cuda")
 
 # MPS dtype override: the engine reads VOXCPM_MPS_DTYPE internally via
 # pick_runtime_dtype() -- we validate it here only to fail fast at startup
@@ -129,24 +139,24 @@ if _MPS_DTYPE:
         )
 
 
-# The engine's device grammar (see voxcpm's resolve_runtime_device):
-# 'auto' (or unset) -> automatic selection, otherwise an explicit device,
-# optionally indexed ('cuda:1').  We check the *grammar* here, at import
-# time, so a typo fails before a model download starts; *availability* of an
-# explicit device is the engine's job at load time (it raises a clear error).
-_DEVICE_RE = re.compile(r"^(auto|cpu|mps|cuda(:\d+)?)$")
+# What this engine can serve, per voxcpm's own resolve_runtime_device: 'auto'
+# (or unset) chooses CUDA/MPS/CPU for the operator, otherwise an explicit
+# device, optionally indexed ('cuda:1').  The grammar rules are shared
+# (docs/01 D8); this declaration is engine capability, not another regex copy.
+DEVICE_FAMILIES = ("auto", "cpu", "mps", "cuda")
+DEVICE_ALLOW_INDEX = True
+DEVICE_SPEC = parse_device(DEVICE_SETTING, env_var=DEVICE_ENV, families=DEVICE_FAMILIES)
+# The canonical device string is what the grammar validated, not the raw env
+# value: parse_device strips surrounding whitespace, and everything downstream
+# (the loader, /health, /capabilities) must see exactly what was accepted.
+DEVICE = DEVICE_SPEC.requested
 
 
-def _validate_config() -> None:
-    """Fail fast on bad configuration instead of partway through a model download."""
-    if not _DEVICE_RE.match(DEVICE):
-        raise ValueError(
-            "VOXCPM_DEVICE must be 'auto', 'cpu', 'mps', 'cuda', or "
-            f"'cuda:<index>', got {DEVICE!r}"
-        )
-
-
-_validate_config()
+# The parse above *is* this server's import-time config validation: a typo'd
+# VOXCPM_DEVICE raises a ValueError naming the variable before anything is
+# downloaded.  Availability is a separate, load-time question (see
+# _check_device_available) -- probing the box at import time would make a
+# CPU-only machine unable to even import the module for /capabilities.
 
 # VoxCPM2's AudioVAE V2 outputs 48 kHz audio (asymmetric encode/decode with
 # built-in super-resolution).  Confirmed against the engine's own
@@ -161,8 +171,10 @@ SEED_MAX = 1000
 # anything shorter than 2 s yields unstable cloning.
 MIN_PROMPT_DURATION_S = 2.0
 
-# Sanity valve for the request payload (~80 s of 48 kHz audio).
-MAX_AUDIO_B64_LEN = 10_000_000
+# Sanity valve for the request payload: the fleet's MAX_AUDIO_B64_CHARS (10M
+# base64 chars) decodes to ~7.5 MB, which is ~78 s of 48 kHz 16-bit mono (96
+# kB/s).
+MAX_AUDIO_B64_LEN = MAX_AUDIO_B64_CHARS
 
 # ---------------------------------------------------------------------------
 # Pydantic schemas
@@ -297,13 +309,20 @@ class SynthesisRequest(BaseModel):
 class SynthesisResponse(CoreSynthesisResponse):
     """The synthesis result (core fields from tts_engine_common, plus fid)."""
 
-    fid: str = Field(..., description="Request ID (internal).")
+    fid: str = Field(
+        ...,
+        description="Per-request id; prefixes this request's server log "
+        "lines and closes the detail of any 500 it raises.",
+    )
 
 
-class HealthResponse(BaseModel):
-    """Health / readiness check."""
+class HealthResponse(CoreHealthResponse):
+    """The /health core from tts_engine_common, with this engine's serverType.
 
-    status: Literal["ok"] = "ok"
+    model/device pick up the import-time config; version carries the shared
+    RELEASE_VERSION constant — overriding it here is how a server drifts.
+    """
+
     serverType: Literal["VoxCPM"] = "VoxCPM"
     model: str = MODEL_NAME_OR_PATH
     device: str = DEVICE
@@ -374,7 +393,7 @@ app = FastAPI(
         "serialized (single shared model).  Machine-readable parameter "
         "metadata at GET /capabilities."
     ),
-    version="0.1.0",
+    version=RELEASE_VERSION,
     lifespan=lifespan,
 )
 
@@ -385,6 +404,10 @@ app.add_api_route(
     tags=["System"],
     summary="Machine-readable description of the request parameters",
 )
+
+# FastAPI's default 422 echoes the rejected body back -- on a voice-cloning
+# server that body is someone's reference recording (issue #78).
+add_validation_error_handler(app)
 
 # ---------------------------------------------------------------------------
 # Runtime -- thin wrapper around the VoxCPM model
@@ -410,10 +433,28 @@ _runtime: VoxCPMRuntime | None = None
 _synthesis_lock = threading.Lock()
 
 
+def _check_device_available() -> None:
+    """Raise unless this box can serve the configured CUDA request.
+
+    The import-time parse only proves the *spelling*; whether GPU 1 exists is
+    a question about the machine, and torch answers neither part usefully --
+    torch.device('cuda:9') constructs happily and is_available() only says
+    *some* GPU exists, so the first complaint would otherwise come from the
+    engine halfway through a download (docs/01 D8).
+    """
+    require_cuda_available(
+        DEVICE_SPEC,
+        is_available=torch.cuda.is_available,
+        device_count=torch.cuda.device_count,
+        env_var=DEVICE_ENV,
+    )
+
+
 def _get_runtime() -> VoxCPMRuntime:
     """Return the global runtime, loading the model once on first call."""
     global _runtime
     if _runtime is None:
+        _check_device_available()
         logger.info(
             "Loading VoxCPM model '{}' on device '{}' (first run downloads "
             "from HuggingFace) ...",
@@ -510,14 +551,19 @@ def synthesize(req: SynthesisRequest) -> SynthesisResponse:
     The full parameter list is documented at GET /capabilities; the request
     schema mirrors it exactly (same model, no drift).
     """
+    # Minted at entry, not at response time (issue #82): every log line this
+    # request writes is labelled with it, and a 500 can name it.
+    fid = new_request_id()
+
     runtime = _get_runtime()
 
     # Resolve randomised seed.
     seed = req.seed if req.seed is not None else random.randint(SEED_MIN, SEED_MAX)
 
     logger.info(
-        "Synthesizing: seed={}, text_len={}, mode={}, cfg={:.1f}, steps={}, "
+        "[{}] Synthesizing: seed={}, text_len={}, mode={}, cfg={:.1f}, steps={}, "
         "retry_badcase={}, normalize={}, lang={} (not forwarded)",
+        fid,
         seed,
         len(req.text),
         "ultimate-cloning" if (req.audio_base64 and req.reference_text)
@@ -596,13 +642,14 @@ def synthesize(req: SynthesisRequest) -> SynthesisResponse:
         rtf = compute_rtf(time_used, len(audio_array), sample_rate)
 
         # Encode the output WAV to base64.
-        audio_bytes = _numpy_to_wav_bytes(audio_array, sample_rate)
+        audio_bytes = numpy_to_wav_bytes(audio_array, sample_rate)
         audio_b64 = base64.b64encode(audio_bytes).decode("ascii")
 
         audio_duration = len(audio_array) / sample_rate if sample_rate else 0.0
         logger.info(
-            "Synthesis complete: {:.1f} s wall-clock, {:.1f} s audio, RTF={}, "
+            "[{}] Synthesis complete: {:.1f} s wall-clock, {:.1f} s audio, RTF={}, "
             "seed={}",
+            fid,
             time_used,
             audio_duration,
             f"{rtf:.3f}" if rtf is not None else "n/a",
@@ -613,14 +660,14 @@ def synthesize(req: SynthesisRequest) -> SynthesisResponse:
             audio_base64=audio_b64,
             sample_rate=sample_rate,
             seed=actual_seed,
-            fid=str(uuid.uuid4()),
+            fid=fid,
             time_used=time_used,
             rtf=rtf,
         )
 
     except Exception as exc:
-        logger.error("Synthesis failed: {}", exc, exc_info=True)
-        raise HTTPException(status_code=500, detail=str(exc))
+        logger.error("[{}] Synthesis failed: {}", fid, exc, exc_info=True)
+        raise HTTPException(status_code=500, detail=f"{exc} [fid {fid}]")
     finally:
         # Clean up the temporary reference audio file(s).
         if prompt_audio_path is not None:
@@ -662,21 +709,6 @@ def _check_reference_audio(raw_bytes: bytes) -> None:
                 f"{MIN_PROMPT_DURATION_S:.0f} s is required for usable voice cloning."
             ),
         )
-
-
-def _numpy_to_wav_bytes(audio_array: np.ndarray, sample_rate: int) -> bytes:
-    """Convert a numpy audio array to WAV-encoded bytes (PCM_16)."""
-    buffer = io.BytesIO()
-    # Clip to [-1, 1]: the PCM_16 conversion wraps out-of-range floats instead
-    # of clamping them, which would produce crackling artifacts.
-    sf.write(
-        buffer,
-        np.clip(audio_array, -1.0, 1.0),
-        sample_rate,
-        format="WAV",
-        subtype="PCM_16",
-    )
-    return buffer.getvalue()
 
 
 # ---------------------------------------------------------------------------

@@ -18,8 +18,11 @@ start unless a local path is given.
 Configuration (environment variables):
     OMNIVOICE_MODEL      HuggingFace id or local path.
                          Default: k2-fsa/OmniVoice
-    OMNIVOICE_DEVICE     Device to load the model on.  One of: cuda, mps, cpu.
-                         Default: cuda
+    OMNIVOICE_DEVICE     Device to load the model on: 'cuda', 'cuda:<index>',
+                         'mps', or 'cpu'.  Default: cuda.  The shared grammar
+                         (docs/01 D8) is checked at import time; a CUDA request
+                         this box cannot serve (no CUDA at all, or an index past
+                         the last GPU) fails before the checkpoint is loaded.
     OMNIVOICE_HOST       Bind host for `python server_omnivoice.py`.
                          Default: 0.0.0.0
     OMNIVOICE_PORT       Bind port for `python server_omnivoice.py`.
@@ -42,7 +45,6 @@ import os
 import random
 import threading
 import time
-import uuid
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -60,12 +62,20 @@ from omnivoice import OmniVoice, OmniVoiceGenerationConfig
 from omnivoice.utils.audio import load_audio_bytes
 from tts_engine_common import (
     DEFAULT_LANGUAGE,
+    CoreHealthResponse,
+    MAX_AUDIO_B64_CHARS,
+    RELEASE_VERSION,
     CoreSynthesisResponse,
+    add_validation_error_handler,
     build_capabilities,
     capabilities_endpoint,
     compute_rtf,
     decode_base64,
+    new_request_id,
     normalize_language,
+    numpy_to_wav_bytes,
+    parse_device,
+    require_cuda_available,
     validate_language_code,
 )
 
@@ -73,10 +83,36 @@ from tts_engine_common import (
 # Configuration
 # ---------------------------------------------------------------------------
 
-SUPPORTED_DEVICES = ("cuda", "mps", "cpu")
-
 MODEL_NAME_OR_PATH = os.getenv("OMNIVOICE_MODEL", "k2-fsa/OmniVoice")
-DEVICE = os.getenv("OMNIVOICE_DEVICE", "cuda")
+DEVICE_ENV = "OMNIVOICE_DEVICE"
+DEVICE_SETTING = os.getenv(DEVICE_ENV, "cuda")
+
+# What this engine can serve.  Like the Qwen3-TTS server, the value goes to
+# transformers' `device_map=`, which accepts an indexed CUDA device, so GPU 1
+# is addressable (the old membership tuple made it unreachable).  Grammar
+# rules are shared (docs/01 D8).
+DEVICE_FAMILIES = ("cuda", "mps", "cpu")
+DEVICE_ALLOW_INDEX = True
+DEVICE_SPEC = parse_device(DEVICE_SETTING, env_var=DEVICE_ENV, families=DEVICE_FAMILIES)
+# The canonical device string is what the grammar validated, not the raw env
+# value: parse_device strips surrounding whitespace, and everything downstream
+# (device_map=, /health, /capabilities) must see exactly what was accepted.
+DEVICE = DEVICE_SPEC.requested
+
+
+def _check_device_available() -> None:
+    """Raise unless this box can serve the configured CUDA request.
+
+    Checked before the loader, not by it: the engine derives the audio
+    tokenizer and sampling rate from the loaded model, so a device the box
+    cannot serve would otherwise be discovered after the download.
+    """
+    require_cuda_available(
+        DEVICE_SPEC,
+        is_available=torch.cuda.is_available,
+        device_count=torch.cuda.device_count,
+        env_var=DEVICE_ENV,
+    )
 
 # Output sample rate is set by the audio tokenizer's feature extractor
 # (higgs-audio-v2, 24 kHz); model.sampling_rate is derived from it at load
@@ -94,21 +130,15 @@ MIN_REF_DURATION_S = 2.0
 # (and reject absurd uploads with) the same figure.
 MAX_REF_DURATION_S = 20.0
 
-# Sanity valve for the request payload (~5 min of 24 kHz audio).
-MAX_AUDIO_B64_LEN = 10_000_000
+# Sanity valve for the request payload: the fleet's MAX_AUDIO_B64_CHARS (10M
+# base64 chars) decodes to ~7.5 MB, which is ~156 s of 24 kHz 16-bit mono (48
+# kB/s).
+MAX_AUDIO_B64_LEN = MAX_AUDIO_B64_CHARS
 
 DEFAULT_PRECISION = "bfloat16"
 
-
-def _validate_config() -> None:
-    """Fail fast on bad configuration instead of partway through a model download."""
-    if DEVICE not in SUPPORTED_DEVICES:
-        raise ValueError(
-            f"OMNIVOICE_DEVICE must be one of {SUPPORTED_DEVICES}, got {DEVICE!r}"
-        )
-
-
-_validate_config()
+# (The device grammar above is this server's only import-time config check;
+# parse_device already rejected a malformed OMNIVOICE_DEVICE.)
 
 # ---------------------------------------------------------------------------
 # Pydantic schemas
@@ -209,14 +239,21 @@ class SynthesisRequest(BaseModel):
 class SynthesisResponse(CoreSynthesisResponse):
     """The synthesis result (core fields from tts_engine_common, plus extras)."""
 
-    fid: str = Field(..., description="Request ID (internal).")
+    fid: str = Field(
+        ...,
+        description="Per-request id; prefixes this request's server log "
+        "lines and closes the detail of any 500 it raises.",
+    )
     num_steps: int = Field(..., description="Flow-matching sampling steps used.")
 
 
-class HealthResponse(BaseModel):
-    """Health / readiness check."""
+class HealthResponse(CoreHealthResponse):
+    """The /health core from tts_engine_common, with this engine's serverType.
 
-    status: Literal["ok"] = "ok"
+    model/device pick up the import-time config; version carries the shared
+    RELEASE_VERSION constant — overriding it here is how a server drifts.
+    """
+
     serverType: Literal["OmniVoice"] = "OmniVoice"
     model: str = MODEL_NAME_OR_PATH
     device: str = DEVICE
@@ -280,7 +317,7 @@ app = FastAPI(
         "shared model).  Machine-readable parameter metadata at "
         "GET /capabilities."
     ),
-    version="0.2.0",
+    version=RELEASE_VERSION,
     lifespan=lifespan,
 )
 
@@ -291,6 +328,10 @@ app.add_api_route(
     tags=["System"],
     summary="Machine-readable description of the request parameters",
 )
+
+# FastAPI's default 422 echoes the rejected body back -- on a voice-cloning
+# server that body is someone's reference recording (issue #78).
+add_validation_error_handler(app)
 
 # ---------------------------------------------------------------------------
 # Runtime — thin wrapper around the OmniVoice model
@@ -331,6 +372,7 @@ def _get_runtime() -> OmniVoiceRuntime:
     """Return the global runtime, loading the model once on first call."""
     global _runtime
     if _runtime is None:
+        _check_device_available()
         logger.info(
             "Loading OmniVoice model '%s' on device '%s' (precision=%s) ...",
             MODEL_NAME_OR_PATH,
@@ -419,14 +461,19 @@ def synthesize(req: SynthesisRequest) -> SynthesisResponse:
     The full parameter list is documented at GET /capabilities; the request
     schema mirrors it exactly (same model, no drift).
     """
+    # Minted at entry, not at response time (issue #82): every log line this
+    # request writes is labelled with it, and a 500 can name it.
+    fid = new_request_id()
+
     runtime = _get_runtime()
 
     # Resolve randomised parameters.
     seed = req.seed if req.seed is not None else random.randint(SEED_MIN, SEED_MAX)
 
     logger.info(
-        "Synthesizing: seed={}, steps={}, text_len={}, guidance={:.1f}, "
+        "[{}] Synthesizing: seed={}, steps={}, text_len={}, guidance={:.1f}, "
         "denoise={}, lang={}",
+        fid,
         seed,
         req.num_steps,
         len(req.text),
@@ -479,12 +526,13 @@ def synthesize(req: SynthesisRequest) -> SynthesisResponse:
         rtf = compute_rtf(time_used, len(audio_array), sample_rate)
 
         # Encode the output WAV to base64.
-        audio_bytes = _numpy_to_wav_bytes(audio_array, sample_rate)
+        audio_bytes = numpy_to_wav_bytes(audio_array, sample_rate)
         audio_b64 = base64.b64encode(audio_bytes).decode("ascii")
 
         audio_duration = len(audio_array) / sample_rate if sample_rate else 0.0
         logger.info(
-            "Synthesis complete: {:.1f} s wall-clock, {:.1f} s audio, RTF={}",
+            "[{}] Synthesis complete: {:.1f} s wall-clock, {:.1f} s audio, RTF={}",
+            fid,
             time_used,
             audio_duration,
             f"{rtf:.3f}" if rtf is not None else "n/a",
@@ -494,15 +542,15 @@ def synthesize(req: SynthesisRequest) -> SynthesisResponse:
             audio_base64=audio_b64,
             sample_rate=sample_rate,
             seed=seed,
-            fid=str(uuid.uuid4()),
+            fid=fid,
             time_used=time_used,
             rtf=rtf,
             num_steps=req.num_steps,
         )
 
     except Exception as exc:
-        logger.error("Synthesis failed: {}", exc, exc_info=True)
-        raise HTTPException(status_code=500, detail=str(exc))
+        logger.error("[{}] Synthesis failed: {}", fid, exc, exc_info=True)
+        raise HTTPException(status_code=500, detail=f"{exc} [fid {fid}]")
 
 
 # ---------------------------------------------------------------------------
@@ -536,21 +584,6 @@ def _check_reference_audio(raw_bytes: bytes) -> None:
                 f"{MIN_REF_DURATION_S:.0f} s is required for usable voice cloning."
             ),
         )
-
-
-def _numpy_to_wav_bytes(audio_array: np.ndarray, sample_rate: int) -> bytes:
-    """Convert a numpy audio array to WAV-encoded bytes (PCM_16)."""
-    buffer = io.BytesIO()
-    # Clip to [-1, 1]: the PCM_16 conversion wraps out-of-range floats instead
-    # of clamping them, which would produce crackling artifacts.
-    sf.write(
-        buffer,
-        np.clip(audio_array, -1.0, 1.0),
-        sample_rate,
-        format="WAV",
-        subtype="PCM_16",
-    )
-    return buffer.getvalue()
 
 
 # ---------------------------------------------------------------------------

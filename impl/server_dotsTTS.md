@@ -3,9 +3,13 @@
 Quick stats:
 
 - **Server script**: [server_dotsTTS.py](server_dotsTTS.py)
+- **GitHub**: https://github.com/studio-dots-ai/dots.tts
 - **Sample rate**: 48 kHz
 - **Notes**:
   - reference audio transcript is optional.
+  - the runtime wants prompt audio as a **file path**, so each request's clip is
+    written to a temp file and deleted again when the request finishes -- the
+    engine re-encodes every request and keeps no path-keyed prompt cache.
 
 ## Installation
 
