@@ -212,7 +212,7 @@ supplementing it with a newer/supplemental one. This avoids code/spec drift over
   - Update new-tts-engine skill a little (#42)
 - **2026-09-27** [v1.4]
   - Added support for BreezeBlue (#20)
-- **Work in progress; add release date when ready** (v1.5)
+- **2026-11-30** (v1.5)
   - Added support for Ming 3 TTS: 0.5b dense and 7.9B MoE ("tiny") voice
     cloning, two servers (the engine's two checkpoints pin conflicting
     dependencies)
