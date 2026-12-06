@@ -246,3 +246,5 @@ supplementing it with a newer/supplemental one. This avoids code/spec drift over
   - Trim down `AGENTS.md` by a lot (it read like a Russian novel) (#83)
   - Add GitHub links to all server doc pages (#69)
   - Add workaround note for known Ming3-TTS issue on Blackwell cards (#93)
+- **Work in progress; add release date when ready** (v1.6)
+  - TODO: release notes for v1.6 release go here

@@ -17,7 +17,7 @@ import uuid
 # release, backwards-compatible or not; SCHEMA_VERSION changes only when the
 # client contract breaks.  See the version-bump skill (.agents/skills/) for
 # the full workflow.
-RELEASE_VERSION = "1.5"
+RELEASE_VERSION = "1.6"
 
 # Bumped only for breaking changes to the capabilities document (see
 # docs/01-server-generification.md, section 3.5).
