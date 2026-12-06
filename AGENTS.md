@@ -30,7 +30,7 @@ before adding a paragraph here.
   **no torch, no engine deps** — it must stay importable and testable on any
   box. NumPy/soundfile are imported *inside* function bodies and declared as the
   optional `audio` extra, so `import tts_engine_common` works without them.
-- `impl/` — fifteen standalone servers, one per engine: `impl/server_<name>.py`
+- `impl/` — sixteen standalone servers, one per engine: `impl/server_<name>.py`
   + matching `impl/server_<name>.md` + `impl/tests/test_server_<name>.py`. Env
   config is documented in each module's docstring.
 - `impl/tests/` — GPU-free HTTP-surface suite, committed `/capabilities`
@@ -68,7 +68,7 @@ The choices an agent reliably "fixes" back into a bug.
 
 ## Shared mechanism, local shape
 
-The repo's recurring failure mode is fifteen servers each hand-rolling the same
+The repo's recurring failure mode is sixteen servers each hand-rolling the same
 helper and only one learning the edge case. These live once in
 `tts_engine_common`; a server may adapt its engine's *shape*, never own a copy.
 Each bullet is pinned by an identity check in the named test.

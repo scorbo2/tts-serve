@@ -39,6 +39,7 @@ Suggest a new one on the [project issues page](https://github.com/scorbo2/tts-se
 - [Ming 3 TTS (MoE)](impl/server_ming3TTS_moe.md)
 - [Audio8 TTS (Realistic Air)](impl/server_audio8TTS.md)
 - [KittenTTS 2](impl/server_kittenTTS.md)
+- [VelvetVoice](impl/server_velvetVoice.md)
 
 ## Quickstart
 
@@ -247,4 +248,7 @@ supplementing it with a newer/supplemental one. This avoids code/spec drift over
   - Add GitHub links to all server doc pages (#69)
   - Add workaround note for known Ming3-TTS issue on Blackwell cards (#93)
 - **Work in progress; add release date when ready** (v1.6)
-  - TODO: release notes for v1.6 release go here
+  - Added support for VelvetVoice: one-step flow-matching TTS on Pocket-TTS,
+    48 kHz (or 24 kHz), 27 preset voices plus zero-shot cloning from a WAV
+    reference; also runnable from a local engine checkout via
+    `envs/velvetvoice/` (#97)

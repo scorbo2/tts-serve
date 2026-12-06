@@ -429,6 +429,52 @@ Decisions taken while implementing:
 - **`student_w4`/`emb4` stay server env vars, not env variants.** One env per
   *engine*, knobs at startup — the memory trade-offs are runtime choices.
 
+### VelvetVoice (2026-12)
+
+`envs/velvetvoice/` builds the VelvetVoice server from a sibling
+`ysharma3501/VelvetVoice` checkout. Here the checkout route is the *only*
+routine one: the engine is not on PyPI at all, so the documented install
+(`pip install git+https://github.com/ysharma3501/VelvetVoice.git`) is already a
+checkout in everything but name — it just cannot be refreshed or patched in
+place, and `tools/serve.py` can.
+
+It was verified on a desktop (RTX 4070 12 GB, Python 3.12.3):
+
+- `uv sync --project envs/velvetvoice` resolved 114 packages to plain PyPI
+  plus the engine's own two git dependencies (`miocodec`, `vocos`) and its
+  per-platform `llama-cpp-python` wheel — torch 2.11.0+cu128, no overrides or
+  extra indexes needed.
+- **`requires-python` is `>=3.12`, not the engine's `>=3.10`.** Its git-only
+  `miocodec` dependency requires `>=3.12`, and uv refuses the whole split
+  otherwise ("the requested Python version (>=3.10) does not satisfy
+  Python>=3.12"). The failure is loud at resolution time, not silent, so the
+  floor is written down in the pyproject rather than discovered.
+- First start downloaded one file (`tts_backbone/velvet_small.pt`, ~500 MB)
+  into `VELVETVOICE_CACHE_DIR`; the server loads `load_mode="tts"`, so the
+  normalizer GGUF and the voice-generator weights are never fetched.
+- `/health` reported `VelvetVoice / YatharthS/VelvetVoice-small / cuda / 1.6`;
+  the live `/capabilities` was byte-identical to the committed snapshot.
+- Preset-voice synthesis (curl): 3 s of 48 kHz WAV in 0.5 s wall-clock
+  (RTF ≈ 0.18), and two requests with `seed: 7` returned **byte-identical**
+  audio — the engine seeds its own sampler from the seed argument.
+- Cloning via `tools/speak.py --ref-audio` produced a 48 kHz clip at
+  RTF ≈ 0.04; the staged temp clip was deleted on the way out, as designed
+  (the engine caches nothing by path).
+
+Decisions taken while implementing:
+
+- **No torch overrides or indexes.** The engine declares no torch or
+  torchaudio requirement at all — both arrive through `pocket-tts`,
+  `sentence-transformers` and `pedalboard` — and declares no index settings,
+  so this is the second environment where nothing has to be replaced. The one
+  caveat is documented in the pyproject: PyPI's aarch64 Linux torch is
+  CPU-only, and a Grace-Blackwell/Jetson box needs the OmniVoice-style cu130
+  source added.
+- **`torch`/`torchaudio` are not listed as direct dependencies.** They would
+  only matter if a `tool.uv.sources` entry named an index, and none does
+  here; the KittenTTS env is the same shape.
+- **Python 3.12** (`.python-version`), the engine's own venv minor version.
+
 ## Adding an environment for another engine
 
 1. Clone the engine next to tts-serve. If it has its own venv, note that venv's
@@ -466,13 +512,13 @@ Decisions taken while implementing:
    section to `impl/server_<name>.md`, and list the new directory in the `envs/`
    bullet of `AGENTS.md`.
 
-Done so far: OmniVoice, Chatterbox, and KittenTTS. Remaining candidates,
-from the current install docs:
+Done so far: OmniVoice, Chatterbox, KittenTTS, and VelvetVoice. Remaining
+candidates, from the current install docs:
 
 | Engine | Current install | Why an env would help |
 |---|---|---|
 | IndexTTS | `uv sync --all-extras` in the engine clone, tts-serve deps pip-installed into that venv | Problems 1 and 2: that uv venv has no pip, so the documented `pip install` reaches the system pip; and even when the deps are installed, the next `uv sync` there removes them |
-| LuxTTS | git-only, plus a git-only dependency | No PyPI route exists, so a checkout is the only option |
+| LuxTTS | git-only, plus a git-only dependency | No PyPI route exists, so a checkout is the only option — the same argument VelvetVoice's env made |
 | Qwen3-TTS, faster-qwen3-tts, dots.tts, VoxCPM | PyPI | Needed for problem 4 (hardware-specific torch), to run from a checkout, or if PyPI lags behind what the server imports (check this first) |
 | Breeze TTS 2 | git-only, no packaging: `pip install -r requirements.txt` (torch 2.9.1) in the clone, server run with the repo on `PYTHONPATH` | Would pin the right torch build, but the checkout has no `pyproject.toml`, so it can't be an editable path dependency; the env would install its requirements and `tools/serve.py` would have to set `PYTHONPATH` |
 | Qwen3-TTS MLX | PyPI (`mlx-audio`) | Low value: no CUDA torch involved |

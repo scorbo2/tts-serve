@@ -29,6 +29,7 @@ More information:
 - [Pocket TTS](server_pocketTTS.md)
 - [Audio8 TTS (Realistic Air)](server_audio8TTS.md)
 - [KittenTTS 2](server_kittenTTS.md)
+- [VelvetVoice](server_velvetVoice.md)
 
 
 ## Running
@@ -86,6 +87,12 @@ carried by the *speaker* — the engine has no language parameter, and its
 115 built-in voices include non-English ones named after their language
 (`German`, `Arabic`, ...). The server accepts any well-formed two-letter
 code, does not forward it, and advertises `languages: null`.
+
+**VelvetVoice** is the simplest no-support case: the engine has no language
+parameter at all (its checkpoint is `english_18m_2026-10` and its reference
+retriever is an English embedding model), so the server accepts any
+well-formed two-letter code, does not forward it, and advertises
+`languages: null`.
 
 ## Engine-specific notes
 
@@ -179,6 +186,15 @@ server's own `GET /capabilities`.
   both. `reference_text` is optional (omitting it runs English-mode Whisper), and
   the advertised 5–30 s clip window is enforced at both ends before the clip is
   staged. Expression control lives inside `text` as tags.
+
+- **[VelvetVoice](server_velvetVoice.md)** — 48 kHz (24 kHz with
+  `VELVETVOICE_CODEC=24k`).
+  One of the bundle's 27 preset `voice`s, `audio_base64` cloning, or neither
+  (the `alba` default) — a clip and a preset together are a `422`. The only
+  engine in the fleet that takes **WAV references alone**: it reads them with
+  `scipy.io.wavfile`, so anything else is a `400`. The 3–40 s window is
+  enforced at both ends; no language forwarding, and the preset list is not
+  advertised because it lives in the downloaded bundle.
 
 
 ## Tests (`tests/`)

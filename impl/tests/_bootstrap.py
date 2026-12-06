@@ -71,3 +71,8 @@ def setup() -> None:
     os.environ.pop("KITTENTTS_MODEL", None)      # default: KittenML/kitten-tts-2
     os.environ.pop("KITTENTTS_DECODER", None)    # default: empty (repository default decoder)
     os.environ.pop("KITTENTTS_WEIGHTS", None)    # default: empty (repository default weights)
+    os.environ["VELVETVOICE_DEVICE"] = "cuda"     # mirror server's documented default
+    os.environ.pop("VELVETVOICE_BUNDLE", None)    # default: small (18M)
+    os.environ.pop("VELVETVOICE_CODEC", None)     # default: 48k
+    os.environ.pop("VELVETVOICE_FLOW_GAIN", None) # default: 1.1
+    os.environ.pop("VELVETVOICE_CACHE_DIR", None) # default: velvet_models

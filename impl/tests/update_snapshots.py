@@ -39,6 +39,7 @@ import server_omnivoice  # noqa: E402
 import server_pocketTTS  # noqa: E402
 import server_qwen3TTS  # noqa: E402
 import server_qwen3TTS_mlx  # noqa: E402
+import server_velvetVoice  # noqa: E402
 import server_voxcpm  # noqa: E402
 
 SNAPSHOTS_DIR = Path(__file__).resolve().parent / "snapshots"
@@ -60,6 +61,7 @@ ENGINES = (
     (server_pocketTTS, "pocket_tts_capabilities.json"),
     (server_audio8TTS, "audio8_tts_capabilities.json"),
     (server_kittenTTS, "kittentts_capabilities.json"),
+    (server_velvetVoice, "velvet_voice_capabilities.json"),
 )
 
 

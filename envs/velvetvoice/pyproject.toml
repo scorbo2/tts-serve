@@ -1,0 +1,72 @@
+# Dedicated uv environment for impl/server_velvetVoice.py, built from a local
+# VelvetVoice git checkout instead of a pip install from git.
+#
+# The checkout route is the only one worth automating here: VelvetVoice is not
+# on PyPI at all, so `pip install git+https://...` is already a checkout in
+# everything but name, and it cannot be refreshed or patched in place.
+#
+# This is a virtual project (nothing here is installed as a package): it only
+# describes the venv. From the tts-serve repo root:
+#
+#     python3 tools/serve.py velvetvoice      # syncs when needed, then starts
+#
+# or by hand:
+#
+#     uv sync --project envs/velvetvoice
+#     uv run --project envs/velvetvoice python impl/server_velvetVoice.py
+#
+# The venv lands in envs/velvetvoice/.venv; it and uv.lock are gitignored.
+#
+# VelvetVoice is expected to be cloned next to tts-serve:
+#
+#     <parent>/VelvetVoice    (https://github.com/ysharma3501/VelvetVoice)
+#     <parent>/tts-serve
+#
+# If your checkout lives elsewhere, edit the `velvet_tts` path under
+# [tool.uv.sources] below. Both VelvetVoice and tts-engine-common are installed
+# editable, so a `git pull` in either takes effect on the next server start.
+#
+# Torch: the engine declares no torch or torchaudio requirement of its own --
+# both arrive transitively through pocket-tts, sentence-transformers and
+# pedalboard -- and it declares no index settings, so the plain PyPI build
+# applies everywhere exactly as it does for a bare install. No overrides, no
+# extra indexes. The one thing to know is that PyPI's aarch64 Linux torch is
+# CPU-only: on a Grace-Blackwell / Jetson / GH200 box, add `torch` and
+# `torchaudio` to `dependencies` above plus a cu130 index source, the way
+# envs/omnivoice/ does it (see docs/04-engine-environments.md).
+#
+# The engine's other heavy dependencies are declared in its own pyproject and
+# resolved from there: a per-platform llama-cpp-python wheel (only the text
+# normalizer needs it, and this server does not load one), plus the git-only
+# `miocodec` and `vocos`.
+
+[project]
+name = "tts-serve-env-velvetvoice"
+version = "0.1.0"
+description = "Environment for the tts-serve VelvetVoice server (local VelvetVoice checkout)"
+# The engine's own pyproject says >=3.10, but its git-only `miocodec`
+# dependency requires >=3.12, so anything lower is unsatisfiable. Resolution
+# fails loudly at `uv sync` if this is lowered, not silently.
+requires-python = ">=3.12"
+dependencies = [
+    "velvet_tts",
+    "tts-engine-common",
+    "fastapi",
+    "uvicorn",
+    "loguru",
+    "soundfile",
+]
+
+[tool.tts-serve]
+# Server started by tools/serve.py (path relative to the repo root).
+server = "impl/server_velvetVoice.py"
+# Prefix of the server's <PREFIX>_HOST / <PREFIX>_PORT variables; lets
+# `tools/serve.py velvetvoice --host H --port N` set VELVETVOICE_HOST / VELVETVOICE_PORT.
+env-prefix = "VELVETVOICE"
+
+[tool.uv]
+package = false
+
+[tool.uv.sources]
+velvet_tts = { path = "../../../VelvetVoice", editable = true }
+tts-engine-common = { path = "../../tts-engine-common", editable = true }
