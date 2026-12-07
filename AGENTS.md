@@ -30,7 +30,7 @@ before adding a paragraph here.
   **no torch, no engine deps** — it must stay importable and testable on any
   box. NumPy/soundfile are imported *inside* function bodies and declared as the
   optional `audio` extra, so `import tts_engine_common` works without them.
-- `impl/` — fifteen standalone servers, one per engine: `impl/server_<name>.py`
+- `impl/` — sixteen standalone servers, one per engine: `impl/server_<name>.py`
   + matching `impl/server_<name>.md` + `impl/tests/test_server_<name>.py`. Env
   config is documented in each module's docstring.
 - `impl/tests/` — GPU-free HTTP-surface suite, committed `/capabilities`
@@ -68,7 +68,7 @@ The choices an agent reliably "fixes" back into a bug.
 
 ## Shared mechanism, local shape
 
-The repo's recurring failure mode is fifteen servers each hand-rolling the same
+The repo's recurring failure mode is sixteen servers each hand-rolling the same
 helper and only one learning the edge case. These live once in
 `tts_engine_common`; a server may adapt its engine's *shape*, never own a copy.
 Each bullet is pinned by an identity check in the named test.
@@ -124,7 +124,13 @@ Each bullet is pinned by an identity check in the named test.
   caches, flags flipped on a vocoder, `torch.compile`d functions,
   `@torch.inference_mode()`, non-thread-safe samplers) is serialized behind a
   per-server `_synthesis_lock`; seeding, staging, and any guard that reads
-  mutable engine state happen **inside** it.
+  mutable engine state happen **inside** it. An engine whose *voice* is state
+  rather than an argument (VelvetVoice: `use_voice()` then `generate()`) needs
+  both calls inside one lock even when the engine claims to be thread-safe —
+  its own lock covers each call, not the pair. Same rule for any subsystem with
+  **no** lock of its own (VelvetVoice's voice generator drives process-cached
+  retrieval/codec models); a subsystem that owns a lock (its text normalizer)
+  stays outside.
 - **Reference clips**: if the engine caches an encoded prompt per path, stage the
   clip as a content-hashed (SHA-256) temp file and **keep** it (deletion races a
   queued request for the same clip; wiping the staging dir reclaims disk only). A
@@ -138,6 +144,16 @@ Each bullet is pinned by an identity check in the named test.
   with an incremented seed, the response carries the engine's
   `last_successful_seed`, not the requested one. Document near-exact CUDA
   reproducibility as such; never promise bit-exact GPU output.
+- **Shared enum member sets**: two engines advertising the same *set* of enum
+  members (Pocket TTS and VelvetVoice both list the engine's 27 voice names)
+  collide in pydantic's core-schema cache — CPython hashes `Literal` by the
+  frozenset of its args, so the first-built schema supplies both enum orders and
+  `/capabilities` depends on import order. Never copy a checkpoint-owned list
+  into a second server: read it from the loaded model and validate per request
+  (what VelvetVoice's `voice` does); if both truly need an enum, sort it in
+  both, as `canonical_language_codes()` does for languages. Pinned by
+  `test_enum_contract.py` — two module imports never reproduce the collision,
+  so only a fleet-sized test can catch it.
 
 ## Test gotchas
 
@@ -198,8 +214,9 @@ covered by none of the contract tests:
 
 - `SERVERS` in `impl/tests/test_language_contract.py`; `SERVER_MODULES` in
   `test_versioning_contract.py`, `test_device_contract.py`,
-  `test_error_contract.py`, `test_audio_contract.py`, `test_request_id_contract.py`
-- All six carry `test_registeredServersCoverEveryImplServerScript`, backed by
+  `test_error_contract.py`, `test_audio_contract.py`,
+  `test_request_id_contract.py`, `test_enum_contract.py`
+- All seven carry `test_registeredServersCoverEveryImplServerScript`, backed by
   `assertRegistryCoversEveryServerScript()` in `impl/tests/helpers.py` — a
   missed registration fails loudly in the file that has it.
 - `test_constant_contract.py` and `test_payload_cap_contract.py` need nothing:

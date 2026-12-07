@@ -30,6 +30,7 @@ import server_omnivoice
 import server_pocketTTS
 import server_qwen3TTS
 import server_qwen3TTS_mlx
+import server_velvetVoice
 import server_voxcpm
 from helpers import assertRegistryCoversEveryServerScript, b64, make_wav_bytes
 
@@ -50,6 +51,7 @@ SERVERS = [
     (server_pocketTTS, False),
     (server_audio8TTS, False),
     (server_kittenTTS, False),
+    (server_velvetVoice, False),
 ]
 SERVER_IDS = [
     "chatterbox",
@@ -67,6 +69,7 @@ SERVER_IDS = [
     "pocket-tts",
     "audio8-tts",
     "kitten-tts",
+    "velvet-voice",
 ]
 
 

@@ -53,6 +53,7 @@ import server_omnivoice
 import server_pocketTTS
 import server_qwen3TTS
 import server_qwen3TTS_mlx
+import server_velvetVoice
 import server_voxcpm
 
 SERVER_MODULES = [
@@ -71,6 +72,7 @@ SERVER_MODULES = [
     server_pocketTTS,
     server_audio8TTS,
     server_kittenTTS,
+    server_velvetVoice,
 ]
 SERVER_IDS = [
     "chatterbox",
@@ -88,6 +90,7 @@ SERVER_IDS = [
     "pocket-tts",
     "audio8-tts",
     "kitten-tts",
+    "velvet-voice",
 ]
 
 

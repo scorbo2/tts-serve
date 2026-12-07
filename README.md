@@ -39,6 +39,7 @@ Suggest a new one on the [project issues page](https://github.com/scorbo2/tts-se
 - [Ming 3 TTS (MoE)](impl/server_ming3TTS_moe.md)
 - [Audio8 TTS (Realistic Air)](impl/server_audio8TTS.md)
 - [KittenTTS 2](impl/server_kittenTTS.md)
+- [VelvetVoice](impl/server_velvetVoice.md)
 
 ## Quickstart
 
@@ -247,4 +248,16 @@ supplementing it with a newer/supplemental one. This avoids code/spec drift over
   - Add GitHub links to all server doc pages (#69)
   - Add workaround note for known Ming3-TTS issue on Blackwell cards (#93)
 - **Work in progress; add release date when ready** (v1.6)
-  - TODO: release notes for v1.6 release go here
+  - Added support for VelvetVoice: one-step flow-matching TTS descended from
+    Pocket TTS, 48 kHz (or 24 kHz), and the fastest engine here so far
+    (RTF ~0.03-0.05 on a 4070, usable on CPU). Three mutually exclusive voice
+    sources: zero-shot cloning from a reference clip (**WAV only**), a
+    *described* voice (`voice_description` plus the engine's
+    `emotion`/`gender`/`speed`/`pitch` controls), or one of the bundle's 27
+    preset voices; `normalize_text` opts into the engine's neural text
+    normalizer, and `VELVET_VOICE_LOAD_MODE` picks what a process loads.
+    Runnable from a local engine checkout via `envs/velvetvoice/` (#97)
+  - Added `impl/tests/test_enum_contract.py`: no two servers may advertise the
+    same enum member set in different orders (pydantic's core-schema cache
+    conflates them, so `/capabilities` would depend on import order — found
+    while adding VelvetVoice, whose voice list matched Pocket TTS's)

@@ -29,6 +29,7 @@ More information:
 - [Pocket TTS](server_pocketTTS.md)
 - [Audio8 TTS (Realistic Air)](server_audio8TTS.md)
 - [KittenTTS 2](server_kittenTTS.md)
+- [VelvetVoice](server_velvetVoice.md)
 
 
 ## Running
@@ -86,6 +87,12 @@ carried by the *speaker* — the engine has no language parameter, and its
 115 built-in voices include non-English ones named after their language
 (`German`, `Arabic`, ...). The server accepts any well-formed two-letter
 code, does not forward it, and advertises `languages: null`.
+
+**VelvetVoice** is the simplest no-support case: the engine has no language
+parameter at all (its checkpoint is `english_18m_2026-10` and its reference
+retriever is an English embedding model), so the server accepts any
+well-formed two-letter code, does not forward it, and advertises
+`languages: null`.
 
 ## Engine-specific notes
 
@@ -180,6 +187,20 @@ server's own `GET /capabilities`.
   the advertised 5–30 s clip window is enforced at both ends before the clip is
   staged. Expression control lives inside `text` as tags.
 
+- **[VelvetVoice](server_velvetVoice.md)** — 48 kHz (24 kHz with
+  `VELVET_VOICE_CODEC=24k`).
+  Three mutually exclusive voice sources — `audio_base64`, `voice_description`
+  (a *described* voice, and the only thing the `emotion`/`gender`/`speed`/
+  `pitch` controls apply to), or one of the bundle's 27 preset `voice`s; none
+  of them is the `alba` default. Two sources together are a `422`. The only
+  engine in the fleet that takes **WAV references alone**: it reads them with
+  `scipy.io.wavfile`, so anything else is a `400`. The 3–40 s window is
+  enforced at both ends (the ceiling is the engine's 512-slot KV budget, shared
+  with the text); no language forwarding, and the preset list is not advertised
+  because it lives in the downloaded bundle. `normalize_text` opts into the
+  engine's neural text normalizer, and `VELVET_VOICE_LOAD_MODE` decides which
+  of the two extras a process can serve — the others are a `422` naming it.
+
 
 ## Tests (`tests/`)
 
@@ -210,10 +231,13 @@ What is covered:
 - The `/synthesize` success path with a fake model — pins what the server
   forwards to the engine: faster-qwen3-tts (the `xvec_only` mode flag and
   transcript handling), Breeze TTS 2 (request dict, template selection,
-  guidance kwargs, seed/request-id forwarding), and both Ming 3 TTS servers
+  guidance kwargs, seed/request-id forwarding), both Ming 3 TTS servers
   (engine task/knob forwarding, seed handling — server-side re-seeding on
   the 0.5b, engine-side on the MoE — and staged-file kept vs deleted per
-  request); real audio generation is still out of scope.
+  request), Pocket TTS (voice-source precedence and the voice-state LRU), and
+  VelvetVoice (which of its three voice sources reaches the engine, which
+  voice-generator controls get forwarded, which work runs inside the synthesis
+  lock, and staged-file cleanup); real audio generation is still out of scope.
 - Cross-server contract tests, one file per contract, run against every
   `impl/server_*.py` registered in that file's list (`SERVERS` /
   `SERVER_MODULES`) — a new engine that skips the registration is covered by
@@ -226,7 +250,10 @@ What is covered:
   that file also globs `impl/server_*.py` and fails on an unregistered
   server), and `test_error_contract.py` (docs/01 §3.4.1: every server registers
   the shared redacting 422 handler, so a rejected request never gets its own
-  multi-megabyte reference clip back). The device test's grammar cases import
+  multi-megabyte reference clip back), and `test_enum_contract.py` (issue #97:
+  no two servers may advertise the same enum member *set* in different orders,
+  because pydantic's core-schema cache conflates them and `/capabilities` then
+  depends on import order). The device test's grammar cases import
   each server in a **fresh
   subprocess** with the device variable overridden, because the in-process
   suite pins that variable (`tests/_bootstrap.py`) and the grammar runs at
@@ -234,7 +261,7 @@ What is covered:
 
 What is *not* covered: actual synthesis (needs a real model + GPU).  The
 `/synthesize` success path is exercised only where a test installs a fake
-model (faster-qwen3-tts, Breeze TTS 2, Ming 3 TTS ×2).
+model — the servers named in the bullet above.
 
 ### Snapshots
 
