@@ -6,11 +6,25 @@ Pocket-TTS: a 7M ("mini") or 18M ("small") speech LM over a MioCodec
 tokenizer, with a LavaSR enhancer that upsamples to 48 kHz whenever the codec
 is "48k".  The engine reports 60x-600x realtime on GPU and 2x-20x on CPU.
 
-The voice comes from one of three places, in this order:
-  1. ``audio_base64`` -- a reference clip, cloned zero-shot;
-  2. ``voice``        -- one of the model bundle's preset voices;
-  3. neither          -- the bundle's default voice ("alba").
-``audio_base64`` and ``voice`` are mutually exclusive (422 if both are given).
+The voice comes from exactly one of four places (the schema refuses a request
+carrying two, so there is no precedence to remember):
+  1. ``audio_base64``      -- a reference clip, cloned zero-shot;
+  2. ``voice_description`` -- a written description ("a gruff old sailor"),
+                             handed to the engine's voice generator, which
+                             retrieves the closest reference in its own
+                             library, edits that embedding, and clones the
+                             result;
+  3. ``voice``             -- one of the model bundle's preset voices;
+  4. neither               -- the bundle's default voice ("alba").
+Only one source per request (422 for two): the engine hands ``use_voice()`` a
+single argument, so two sources is ambiguous rather than additive.
+
+The engine's voice-shaping controls (``emotion``, ``emotion_strength``,
+``gender``, ``gender_strength``, ``speed``, ``pitch``) belong to
+``voice_description`` and to no other source: ``velvet_tts`` reads them only
+while building a described voice (velvet_tts/controls/search.py).  A request
+carrying one without a description is therefore a 422, never a knob that was
+quietly ignored -- and a preset or a cloned clip stays exactly what it is.
 
 Reference clips are **WAV only**: the engine reads them with
 ``scipy.io.wavfile`` (velvet_tts/_audio.py), which has no idea about MP3, OGG
@@ -29,12 +43,22 @@ The engine has no language parameter -- its checkpoint is English
 model -- so ``language`` is accepted for API consistency (docs/02) and never
 forwarded; ``/capabilities`` advertises ``languages: null``.
 
-Two of the engine's headline features are deliberately **not** exposed here:
-neural text normalization (``velvet.normalize()``, which needs a llama.cpp
-GGUF loaded alongside the model) and text-prompted voice generation
-(``velvet.generate_voice()`).  Both live behind the engine's ``load_mode``
-and both are documented in server_velvetVoice.md; this server loads
-``load_mode="tts"``, the engine's own low-memory configuration.
+Two more of the engine's features are exposed here: ``normalize_text`` runs
+the engine's neural text normalizer (a llama.cpp GGUF) over the request text
+first, and ``voice_description`` uses the text-prompted voice generator
+(``velvet.generate_voice()``).  Which of the two this process can honour is
+decided by ``VELVET_VOICE_LOAD_MODE`` at startup: asking a server that loaded
+only the backbone for either is a 422 naming the load mode, never the engine's
+RuntimeError arriving as a 500.
+
+Note what ``load_mode`` does *not* cover: the voice generator's own retriever
+(``ibm-granite/granite-embedding-small-english-r2``) and decoder
+(``Aratako/MioCodec-25Hz-24kHz``) are cached lazily *inside* ``generate_voice``
+(velvet_tts/controls/search.py), so even with ``load_mode=all`` the first
+``voice_description`` request on a fresh box pulls a few hundred further
+megabytes inside the request.  This server deliberately does not pre-warm them:
+pre-warming would charge every deployment for RAM only described voices need.
+The hazard is written up in server_velvetVoice.md instead.
 
 ``seed`` is meaningful and reproducible: the engine seeds its own sampler from
 the seed argument it is handed (velvet_tts/_runtime.py), so the same seed,
@@ -45,7 +69,7 @@ local cache directory on first start; after that the server runs fully
 offline.
 
 Configuration (environment variables):
-    VELVETVOICE_DEVICE      Device to load the model on: 'auto', 'cpu', 'cuda'
+    VELVET_VOICE_DEVICE      Device to load the model on: 'auto', 'cpu', 'cuda'
                             or 'cuda:<index>'.  Default: cuda.  The engine
                             honors an ordinal (it builds torch.device(device)
                             and keeps .index), so 'cuda:1' addresses the second
@@ -53,20 +77,24 @@ Configuration (environment variables):
                             available, else CPU.  An unavailable device is a
                             startup error, never a silent fallback -- unlike
                             LuxTTS, this engine does not resolve one itself.
-    VELVETVOICE_BUNDLE      Model bundle: 'small' (18M) or 'mini' (7M).
+    VELVET_VOICE_BUNDLE      Model bundle: 'small' (18M) or 'mini' (7M).
                             Default: small
-    VELVETVOICE_CODEC       Output codec: '48k' (LavaSR-enhanced, 48000 Hz) or
+    VELVET_VOICE_CODEC       Output codec: '48k' (LavaSR-enhanced, 48000 Hz) or
                             '24k' (native, 24000 Hz and slightly faster).
                             Default: 48k
-    VELVETVOICE_FLOW_GAIN   Conditioning gain baked into the flow network;
+    VELVET_VOICE_FLOW_GAIN   Conditioning gain baked into the flow network;
                             the engine's README suggests 0.8-1.2.
                             Default: 1.1
-    VELVETVOICE_CACHE_DIR   Where the engine caches its HuggingFace download.
+    VELVET_VOICE_LOAD_MODE  What the engine loads: 'all' (default), 'tts'
+                            (backbone only: normalize_text and
+                            voice_description are then refused with a 422),
+                            'normalizer', or 'voice_gen'.  Default: all
+    VELVET_VOICE_CACHE_DIR   Where the engine caches its HuggingFace download.
                             Relative paths resolve against the server's working
                             directory.  Default: velvet_models
-    VELVETVOICE_HOST        Bind host for `python server_velvetVoice.py`.
+    VELVET_VOICE_HOST        Bind host for `python server_velvetVoice.py`.
                             Default: 0.0.0.0
-    VELVETVOICE_PORT        Bind port for `python server_velvetVoice.py`.
+    VELVET_VOICE_PORT        Bind port for `python server_velvetVoice.py`.
                             Default: 7500
 
 Install the engine.  VelvetVoice is not on PyPI, so it comes from git:
@@ -106,6 +134,7 @@ from loguru import logger
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from velvet_tts import VelvetVoice
+from velvet_tts.controls import AVAILABLE as ENGINE_VOICE_CONTROLS
 
 from tts_engine_common import (
     DEFAULT_LANGUAGE,
@@ -137,7 +166,7 @@ from tts_engine_common import (
 # really does address a second GPU (velvet_tts/engine.py); 'auto' is the
 # engine's own "CUDA if there is one, else CPU".  MPS and XPU are not: the
 # engine rejects any device whose type is not cpu or cuda.
-DEVICE_ENV = "VELVETVOICE_DEVICE"
+DEVICE_ENV = "VELVET_VOICE_DEVICE"
 DEVICE_SETTING = os.getenv(DEVICE_ENV, "cuda")
 DEVICE_FAMILIES = ("auto", "cpu", "cuda")
 DEVICE_ALLOW_INDEX = True
@@ -151,28 +180,34 @@ DEVICE_SPEC = parse_device(
 # /health and /capabilities report.  Never the raw environment value.
 DEVICE = DEVICE_SPEC.requested
 
-BUNDLE = os.getenv("VELVETVOICE_BUNDLE", "small")
-CODEC = os.getenv("VELVETVOICE_CODEC", "48k")
-FLOW_GAIN = float(os.getenv("VELVETVOICE_FLOW_GAIN", "1.1"))
-CACHE_DIR = os.getenv("VELVETVOICE_CACHE_DIR", "velvet_models")
+BUNDLE = os.getenv("VELVET_VOICE_BUNDLE", "small")
+CODEC = os.getenv("VELVET_VOICE_CODEC", "48k")
+FLOW_GAIN = float(os.getenv("VELVET_VOICE_FLOW_GAIN", "1.1"))
+CACHE_DIR = os.getenv("VELVET_VOICE_CACHE_DIR", "velvet_models")
+LOAD_MODE = os.getenv("VELVET_VOICE_LOAD_MODE", "all").strip().lower()
 
-# The engine's own vocabulary for the two knobs above (VelvetVoice.__init__
+# The engine's own vocabulary for the knobs above (VelvetVoice.__init__
 # and load_model); copied here so a typo fails at startup, not after a
 # several-hundred-megabyte download.
 BUNDLES = ("small", "mini")
 CODECS = ("48k", "24k")
+LOAD_MODES = ("all", "tts", "normalizer", "voice_gen")
 
 
 def _validate_config() -> None:
     """Fail fast on bad configuration instead of partway through a download."""
     if BUNDLE not in BUNDLES:
-        raise ValueError(f"VELVETVOICE_BUNDLE must be one of {BUNDLES}, got {BUNDLE!r}")
+        raise ValueError(f"VELVET_VOICE_BUNDLE must be one of {BUNDLES}, got {BUNDLE!r}")
     if CODEC not in CODECS:
-        raise ValueError(f"VELVETVOICE_CODEC must be one of {CODECS}, got {CODEC!r}")
+        raise ValueError(f"VELVET_VOICE_CODEC must be one of {CODECS}, got {CODEC!r}")
     if not math.isfinite(FLOW_GAIN) or FLOW_GAIN <= 0:
-        raise ValueError(f"VELVETVOICE_FLOW_GAIN must be finite and positive, got {FLOW_GAIN}")
+        raise ValueError(f"VELVET_VOICE_FLOW_GAIN must be finite and positive, got {FLOW_GAIN}")
+    if LOAD_MODE not in LOAD_MODES:
+        raise ValueError(
+            f"VELVET_VOICE_LOAD_MODE must be one of {LOAD_MODES}, got {LOAD_MODE!r}"
+        )
     if not CACHE_DIR.strip():
-        raise ValueError("VELVETVOICE_CACHE_DIR must not be empty")
+        raise ValueError("VELVET_VOICE_CACHE_DIR must not be empty")
 
 
 _validate_config()
@@ -207,9 +242,63 @@ MAX_PROMPT_DURATION_S = 40.0
 # MAX_PROMPT_DURATION_S gate above is the real limit on clip length either way.
 MAX_AUDIO_B64_LEN = MAX_AUDIO_B64_CHARS
 
+# Which request fields this process can honour, derived from load_mode so a
+# request is refused at the boundary instead of by the engine's RuntimeError.
+# 'voice_gen' loads the retriever *and* the backbone, 'normalizer' the GGUF and
+# the backbone, and 'tts' the backbone alone (velvet_tts/pipeline.py).
+NORMALIZER_LOADED = LOAD_MODE in ("all", "normalizer")
+VOICE_GENERATOR_LOADED = LOAD_MODE in ("all", "voice_gen")
+
+# The engine's control vocabulary (velvet_tts.controls.AVAILABLE) is one flat
+# tuple of emotions *and* genders; the request schema splits it because
+# ``emotion`` and ``gender`` are separate engine arguments, and it splits it
+# from the engine's own tuple rather than from a copy so a control the engine
+# does not know is never advertised here.  The genders are spelled male/female
+# by the engine (controls/search.py refuses anything else), so they are here.
+GENDERS = ("female", "male")
+EMOTIONS = tuple(sorted(c for c in ENGINE_VOICE_CONTROLS if c not in GENDERS))
+
+# Ranges from the engine's own information/character_creation.md.  The engine
+# validates the control *names* and only bounds gender/emotion strength
+# magnitudes -- speed=99 is accepted and sounds like it -- so this schema is
+# the only thing holding the documented envelope.
+SPEED_MIN, SPEED_MAX = 0.5, 1.5
+PITCH_MIN, PITCH_MAX = -5.0, 5.0
+EMOTION_STRENGTH_MIN, EMOTION_STRENGTH_MAX = 0.0, 2.0
+GENDER_STRENGTH_MIN, GENDER_STRENGTH_MAX = 0.0, 1.0
+
+Emotion = Literal[EMOTIONS]
+Gender = Literal[GENDERS]
+
 # ---------------------------------------------------------------------------
 # Pydantic schemas
 # ---------------------------------------------------------------------------
+
+
+# What a request asking for a component this process did not load is told, in
+# the field description and in the 422: a boundary refusal that names the knob
+# to change, not the engine's RuntimeError arriving as a 500.
+NORMALIZER_UNAVAILABLE = (
+    "normalize_text is unavailable on this server: it was started with a "
+    "VELVET_VOICE_LOAD_MODE that does not load the text normalizer "
+    "('all' or 'normalizer' do)"
+)
+VOICE_GENERATOR_UNAVAILABLE = (
+    "voice_description is unavailable on this server: it was started with a "
+    "VELVET_VOICE_LOAD_MODE that does not load the voice generator ('all' or "
+    "'voice_gen' do); use `voice` or `audio_base64` instead"
+)
+
+# Import-time phrasing for the field descriptions, so /capabilities never
+# advertises a knob this process would 422.
+_NORMALIZER_NOTE = "" if NORMALIZER_LOADED else (
+    "Unavailable on this instance (its VELVET_VOICE_LOAD_MODE excludes the "
+    "normalizer).  "
+)
+_VOICE_GENERATOR_NOTE = "" if VOICE_GENERATOR_LOADED else (
+    "Unavailable on this instance (its VELVET_VOICE_LOAD_MODE excludes the "
+    "voice generator).  "
+)
 
 
 class SynthesisRequest(BaseModel):
@@ -237,8 +326,10 @@ class SynthesisRequest(BaseModel):
             "Reference voice sample (3-40 s of a single speaker; 10 s clones "
             "well) as a base64 string, cloned zero-shot.  The engine reads "
             "references with scipy.io.wavfile, so this must be **WAV** -- an "
-            "MP3/OGG/FLAC upload is a 400.  Omit to use `voice` or the "
-            "bundle's default voice.  Mutually exclusive with `voice`."
+            "MP3/OGG/FLAC upload is a 400.  Omit to use `voice_description`, "
+            "`voice`, or the bundle's default voice.  Mutually exclusive with "
+            "both of those.  The engine uses no transcript, so there is no "
+            "`reference_text` field."
         ),
     )
     language: str | None = Field(
@@ -270,8 +361,87 @@ class SynthesisRequest(BaseModel):
             "same set, e.g. 'alba', 'anna', 'eve', 'vera').  The list is not "
             "advertised in this document because it belongs to the downloaded "
             "bundle, not to the server; an unknown name is a 400 that lists "
-            "what the bundle does offer.  Omit (together with `audio_base64`) "
-            "to use the default voice.  Mutually exclusive with `audio_base64`."
+            "what the bundle does offer.  Omit (together with `audio_base64` "
+            "and `voice_description`) to use the default voice.  Mutually "
+            "exclusive with both of those."
+        ),
+    )
+
+    voice_description: str | None = Field(
+        None,
+        min_length=1,
+        description=(
+            "Spoken description of a voice to synthesize, e.g. 'a gruff old "
+            "sailor'.  The engine retrieves the closest reference in its own "
+            "voice library, edits that embedding, and clones the result.  "
+            + _VOICE_GENERATOR_NOTE
+            + "Mutually exclusive with `audio_base64` and `voice`; the only "
+            "source the `emotion`/`gender`/`speed`/`pitch` controls apply to. "
+            "The engine's own guidance: describe the character and its "
+            "register, not the sentence to be spoken."
+        ),
+    )
+    emotion: Emotion | None = Field(
+        None,
+        description=(
+            "Emotional colour applied to a `voice_description` voice.  "
+            + _VOICE_GENERATOR_NOTE + "Requires `voice_description`."
+        ),
+    )
+    emotion_strength: float | None = Field(
+        None,
+        ge=EMOTION_STRENGTH_MIN,
+        le=EMOTION_STRENGTH_MAX,
+        description=(
+            "Emotion intensity (engine: ~0.5 normal, 1-2 extreme, may affect "
+            "timbre).  " + _VOICE_GENERATOR_NOTE + "Requires `emotion`."
+        ),
+    )
+    gender: Gender | None = Field(
+        None,
+        description=(
+            "Target vocal gender for a `voice_description` voice.  "
+            + _VOICE_GENERATOR_NOTE + "Requires `voice_description`."
+        ),
+    )
+    gender_strength: float | None = Field(
+        None,
+        ge=GENDER_STRENGTH_MIN,
+        le=GENDER_STRENGTH_MAX,
+        description=(
+            "Gender adherence (engine: 1.0 for strict, lower for a blended or "
+            "neutral voice).  " + _VOICE_GENERATOR_NOTE + "Requires `gender`."
+        ),
+    )
+    speed: float | None = Field(
+        None,
+        ge=SPEED_MIN,
+        le=SPEED_MAX,
+        description=(
+            "Speech-rate multiplier for a `voice_description` voice (higher is "
+            "faster).  " + _VOICE_GENERATOR_NOTE
+            + "Requires `voice_description`."
+        ),
+    )
+    pitch: float | None = Field(
+        None,
+        ge=PITCH_MIN,
+        le=PITCH_MAX,
+        description=(
+            "Pitch shift in semitones for a `voice_description` voice.  "
+            + _VOICE_GENERATOR_NOTE + "Requires `voice_description`."
+        ),
+    )
+
+    # --- engine-specific: text handling -----------------------------------
+    normalize_text: bool = Field(
+        False,
+        description=(
+            "Run the engine's neural text normalizer over `text` first.  "
+            "Unneeded for ordinary sentences; it is what makes symbols, math "
+            "and formatted text speak correctly (e.g. 'x in [-3, 5)' becomes "
+            "'x is in the half-open interval from minus three to five').  "
+            + _NORMALIZER_NOTE + "Costs about 0.4 s per request."
         ),
     )
 
@@ -298,13 +468,53 @@ class SynthesisRequest(BaseModel):
         # language detection to sentinel for.
         return validate_language_code(v)
 
+    @field_validator("voice_description")
+    @classmethod
+    def _check_voice_generator_loaded(cls, v: str | None) -> str | None:
+        if v is not None and not VOICE_GENERATOR_LOADED:
+            raise ValueError(VOICE_GENERATOR_UNAVAILABLE)
+        return v
+
+    @field_validator("normalize_text")
+    @classmethod
+    def _check_normalizer_loaded(cls, v: bool) -> bool:
+        if v and not NORMALIZER_LOADED:
+            raise ValueError(NORMALIZER_UNAVAILABLE)
+        return v
+
     @model_validator(mode="after")
-    def _voice_source_exclusive(self) -> "SynthesisRequest":
-        # The engine takes exactly one voice source per request
-        # (use_voice(source)), so both together is ambiguous rather than
-        # additive: reject instead of silently picking one.
-        if self.audio_base64 is not None and self.voice is not None:
-            raise ValueError("audio_base64 and voice are mutually exclusive; send one")
+    def _voice_source_and_controls_are_coherent(self) -> "SynthesisRequest":
+        # One voice source, or none (which means the bundle default).  Two is
+        # ambiguous: the engine takes a single argument to use_voice(), so
+        # refuse rather than hand back a voice the client did not ask for.
+        sources = [
+            name
+            for name, given in (
+                ("audio_base64", self.audio_base64 is not None),
+                ("voice_description", self.voice_description is not None),
+                ("voice", self.voice is not None),
+            )
+            if given
+        ]
+        if len(sources) > 1:
+            raise ValueError(
+                f"{', '.join(sources)} are mutually exclusive; send one voice source"
+            )
+        # Every voice-generator control is a no-op without a description to
+        # apply it to -- the engine reads them only inside generate_voice().
+        # Accepting and ignoring them would let a client believe its described
+        # voice was angry when nothing in the request could have made it so.
+        if self.emotion is not None and self.voice_description is None:
+            raise ValueError("emotion requires voice_description")
+        if self.emotion_strength is not None and self.emotion is None:
+            raise ValueError("emotion_strength requires emotion")
+        if self.gender is not None and self.voice_description is None:
+            raise ValueError("gender requires voice_description")
+        if self.gender_strength is not None and self.gender is None:
+            raise ValueError("gender_strength requires gender")
+        for name in ("speed", "pitch"):
+            if getattr(self, name) is not None and self.voice_description is None:
+                raise ValueError(f"{name} requires voice_description")
         return self
 
 
@@ -349,13 +559,14 @@ CAPABILITIES = build_capabilities(
         "min_duration_s": MIN_PROMPT_DURATION_S,
         "max_duration_s": MAX_PROMPT_DURATION_S,
         "note": (
-            "Optional: omit to use a `voice` preset or the bundle's default "
-            "voice.  The engine reads references with scipy.io.wavfile, so "
-            "the container must be WAV.  3-40 s: the floor is the engine "
-            "README's, the ceiling is its 512 slot KV budget (measured).  "
-            "That budget is shared with the generated text, so a clip near "
-            "the ceiling only supports short text.  No transcript is needed "
-            "— there is no `reference_text` field."
+            "Optional: omit to use a described voice (`voice_description`), a "
+            "`voice` preset, or the bundle's default voice.  The engine reads "
+            "references with scipy.io.wavfile, so the container must be WAV. "
+            " 3-40 s: the floor is the engine README's, the ceiling is its 512 "
+            "slot KV budget (measured).  That budget is shared with the "
+            "generated text, so a clip near the ceiling only supports short "
+            "text.  No transcript is needed — there is no `reference_text` "
+            "field."
         ),
     },
     # docs/02 no-support case (the LuxTTS/Pocket TTS precedent): the engine
@@ -363,6 +574,14 @@ CAPABILITIES = build_capabilities(
     # forwarded and there is nothing honest to advertise.  Which checkpoint
     # is loaded shows up in the `model` label instead.
     languages=None,
+    overrides={
+        "emotion": {"advanced": True},
+        "emotion_strength": {"step": 0.1, "advanced": True},
+        "gender": {"advanced": True},
+        "gender_strength": {"step": 0.1, "advanced": True},
+        "speed": {"step": 0.05, "advanced": True},
+        "pitch": {"step": 0.5, "advanced": True},
+    },
 )
 
 # ---------------------------------------------------------------------------
@@ -388,10 +607,10 @@ app = FastAPI(
     title="VelvetVoice API",
     description=(
         "REST API around VelvetVoice, a lightweight one-step flow-matching "
-        "engine.  Send text with a reference clip, a preset voice name, or "
-        "neither, and get back speech.  Synthesis requests are serialized "
-        "(single shared model).  Machine-readable parameter metadata at "
-        "GET /capabilities."
+        "engine.  Send text with a reference clip, a written voice "
+        "description, a preset voice name, or neither, and get back speech.  "
+        "Synthesis requests are serialized (single shared model).  "
+        "Machine-readable parameter metadata at GET /capabilities."
     ),
     version=RELEASE_VERSION,
     lifespan=lifespan,
@@ -433,6 +652,14 @@ _runtime: VelvetVoiceRuntime | None = None
 # would therefore switch each other's voice mid-generation, so the pair is
 # one critical section.  (The engine serializes each call internally with its
 # own lock -- that is not the same thing as making the pair atomic.)
+#
+# Building a described voice lives inside the same section on purpose.  The
+# engine's voice generator has no lock of its own anywhere in
+# velvet_tts/controls/, and it drives process-wide cached SentenceTransformer
+# and MioCodec instances (controls/search.py), so running it beside a
+# generation would both race those models and overlap two GPU jobs -- which is
+# the thing this lock exists to prevent.  The text normalizer, by contrast,
+# owns a Lock (velvet_tts/text_normalizer/model_cpp.py) and stays outside it.
 _synthesis_lock = threading.Lock()
 
 _TEMP_AUDIO_DIR = temp_audio_dir("velvet_voice_rest_api")
@@ -474,23 +701,36 @@ def _get_runtime() -> VelvetVoiceRuntime:
         # a startup error, and this engine does not fall back on its own.
         _check_device_available()
         logger.info(
-            "Loading {} (bundle={}, codec={}, flow_gain={}, device={}; first "
-            "run downloads from HuggingFace into {}) ...",
+            "Loading {} (bundle={}, codec={}, flow_gain={}, device={}, "
+            "load_mode={}; first run downloads from HuggingFace into {}) ...",
             MODEL_LABEL,
             BUNDLE,
             CODEC,
             FLOW_GAIN,
             DEVICE,
+            LOAD_MODE,
             CACHE_DIR,
         )
         engine = VelvetVoice(
-            load_mode="tts",
+            load_mode=LOAD_MODE,
             bundle=BUNDLE,
             codec=CODEC,
             device=DEVICE,
             flow_gain=FLOW_GAIN,
             cache_dir=CACHE_DIR,
         )
+        # The engine derives its rate from the same codec string this server
+        # read at import time.  If an engine update ever changed that rule, the
+        # advertised sample_rate and the returned audio would disagree and
+        # every client would play the file at the wrong pitch -- so check it
+        # here, loudly at startup, rather than in someone's app.
+        if engine.tts.sample_rate != SAMPLE_RATE:
+            raise RuntimeError(
+                f"VELVET_VOICE_CODEC={CODEC!r} was expected to give "
+                f"{SAMPLE_RATE} Hz but the engine reports "
+                f"{engine.tts.sample_rate} Hz; update SAMPLE_RATE in this "
+                "server rather than trusting /capabilities"
+            )
         _runtime = VelvetVoiceRuntime(
             engine=engine,
             sample_rate=engine.tts.sample_rate,
@@ -498,11 +738,20 @@ def _get_runtime() -> VelvetVoiceRuntime:
             voices=_preset_voices(engine),
         )
         logger.info(
-            "Model loaded: {} Hz, device {}, {} preset voices.",
+            "Model loaded: {} Hz, device {}, {} preset voices "
+            "(normalizer={}, voice generator={}).",
             _runtime.sample_rate,
             _runtime.device,
             "unknown" if _runtime.voices is None else len(_runtime.voices),
+            "loaded" if NORMALIZER_LOADED else "not loaded",
+            "loaded" if VOICE_GENERATOR_LOADED else "not loaded",
         )
+        if VOICE_GENERATOR_LOADED:
+            logger.info(
+                "Note: the voice generator's retriever and codec download "
+                "several hundred MB on the first voice_description request "
+                "(they are cached lazily inside the engine)."
+            )
     return _runtime
 
 
@@ -561,12 +810,12 @@ def health() -> HealthResponse:
     "/synthesize",
     response_model=SynthesisResponse,
     tags=["Synthesis"],
-    summary="Synthesize speech from text + reference audio or preset voice",
+    summary="Synthesize speech from text + reference clip, described or preset voice",
 )
 def synthesize(req: SynthesisRequest) -> SynthesisResponse:
     """
-    Synthesize audio using the provided text plus a reference clip, a preset
-    voice, or neither (the bundle's default voice).
+    Synthesize audio using the provided text plus a reference clip, a written
+    voice description, a preset voice, or neither (the bundle's default voice).
 
     The full parameter list is documented at GET /capabilities; the request
     schema mirrors it exactly (same model, no drift).
@@ -581,9 +830,15 @@ def synthesize(req: SynthesisRequest) -> SynthesisResponse:
 
     # Resolve the voice source before any work: a clip is staged to a temp
     # file the engine can read, a preset name is handed over as-is, and
-    # silence means the bundle default.  `staged` tracks the one case that
-    # owns a file, so cleanup can never delete a path it did not write.
+    # silence means the bundle default.  `staged` and `described_voice` track
+    # the two cases that own a file, so cleanup can never delete a path it did
+    # not write.
+    #
+    # A described voice is chosen here but built inside the lock below: the
+    # engine's voice generator is model work (shared cached retriever and
+    # codec, no lock of its own), not disk I/O -- see _synthesis_lock.
     staged: str | None = None
+    described_voice: str | None = None
     if req.voice is not None:
         if runtime.voices is not None and req.voice not in runtime.voices:
             raise HTTPException(
@@ -607,36 +862,63 @@ def synthesize(req: SynthesisRequest) -> SynthesisResponse:
         staged = write_temp_audio(raw_audio, _TEMP_AUDIO_DIR)
         source = staged
         source_label = "reference clip"
+    elif req.voice_description is not None:
+        # Built under the lock, from the description; see _synthesis_lock.
+        source = None
+        source_label = f"described:{_preview(req.voice_description)}"
     else:
         source = DEFAULT_VOICE
         source_label = f"default:{DEFAULT_VOICE}"
 
     logger.info(
-        "[{}] Synthesizing: seed={}, text_len={}, voice={}, lang={} (not forwarded)",
+        "[{}] Synthesizing: seed={}, text_len={}, voice={}, normalize={}, "
+        "lang={} (not forwarded)",
         fid,
         seed,
         len(req.text),
         source_label,
+        req.normalize_text,
         req.language,
     )
 
     try:
+        text = req.text
+        if req.normalize_text:
+            # Deliberately outside the synthesis lock and before t0: the
+            # normalizer is a separate llama.cpp model that owns a Lock
+            # (velvet_tts/text_normalizer/model_cpp.py), so it neither needs
+            # the backbone to itself nor belongs in this request's RTF.
+            text = _normalize_text(runtime, req.text, fid)
+
         t0 = time.perf_counter()
 
         with _synthesis_lock:
+            if req.voice_description is not None:
+                # Engine inference, so inside the lock (see the note on
+                # _synthesis_lock): it hands back a WAV path that is then
+                # cloned exactly like a client-supplied reference.
+                described_voice = _make_described_voice(runtime, req, fid)
+                source = described_voice
             # The engine signals every input problem it can see -- a clip past
             # its KV budget, a non-WAV container, non-finite samples, a text
             # that leaves no room to generate -- as ValueError.  Those are 400s
             # a client can act on; anything else stays a 500 below.
             try:
                 runtime.engine.tts.use_voice(source)
-            except ValueError as exc:
+            except (ValueError, FileNotFoundError) as exc:
+                # The engine's own input refusals: a clip past its KV budget,
+                # a non-finite sample, or a name that is neither a bundle
+                # preset nor a file on disk.  FileNotFoundError is caught here
+                # too because _voice_source() raises it rather than ValueError
+                # when a name looks like a path -- which is reachable for a
+                # voice this server could not check (runtime.voices is None).
                 logger.warning("[{}] Engine refused the voice: {}", fid, exc)
                 raise HTTPException(
-                    status_code=400, detail=f"Reference audio was rejected: {exc}"
+                    status_code=400,
+                    detail=f"The engine refused this voice source: {exc}",
                 ) from exc
             try:
-                result = runtime.engine.tts.generate([req.text], seed=seed)
+                result = runtime.engine.tts.generate([text], seed=seed)
             except ValueError as exc:
                 # Almost always the shared KV budget: the reference prefix and
                 # the text chunk plus its generation have to fit in 512 slots
@@ -690,15 +972,76 @@ def synthesize(req: SynthesisRequest) -> SynthesisResponse:
         logger.error("[{}] Synthesis failed: {}", fid, exc, exc_info=True)
         raise HTTPException(status_code=500, detail=f"{exc} [fid {fid}]")
     finally:
-        # Only the staged clip owns a file; a preset name and the default do
-        # not, and cleanup_temp() swallows its own failures.
+        # The staged clip and the generated described voice are the only two
+        # files this request owns; a preset name and the bundle default own
+        # nothing, and cleanup_temp() swallows its own failures.
         if staged is not None:
             cleanup_temp(staged)
+        if described_voice is not None:
+            cleanup_temp(described_voice)
 
 
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
+
+
+def _normalize_text(runtime: VelvetVoiceRuntime, text: str, fid: str) -> str:
+    """Run the engine's neural text normalizer over the request text."""
+    t0 = time.perf_counter()
+    normalized = runtime.engine.normalize(text)
+    logger.info(
+        "[{}] Text normalized in {:.2f} s: '{}' -> '{}'",
+        fid,
+        time.perf_counter() - t0,
+        _preview(text),
+        _preview(normalized),
+    )
+    return normalized
+
+
+def _make_described_voice(
+    runtime: VelvetVoiceRuntime, req: SynthesisRequest, fid: str
+) -> str:
+    """Materialize a described voice as a WAV the engine can then clone.
+
+    The generator only hands back a path *after* saving the clip there, and a
+    path is exactly what ``use_voice()`` wants, so a described voice is staged
+    like a client-supplied one.  Named with the request id (this module mints
+    no ids of its own) and deleted when the request finishes.  Only the
+    controls the client actually sent are forwarded: the engine distinguishes
+    "unset" from "set to the default" and passing None for all of them is not
+    the same as passing none of them.
+    """
+    controls = {
+        name: value
+        for name, value in (
+            ("emotion", req.emotion),
+            ("emotion_strength", req.emotion_strength),
+            ("gender", req.gender),
+            ("gender_strength", req.gender_strength),
+            ("speed", req.speed),
+            ("pitch", req.pitch),
+        )
+        if value is not None
+    }
+    path = str(_TEMP_AUDIO_DIR / f"{fid}_voice.wav")
+    logger.info(
+        "[{}] Generating a described voice: description='{}', controls={}",
+        fid,
+        _preview(req.voice_description or ""),
+        controls or "none",
+    )
+    runtime.engine.generate_voice(
+        description=req.voice_description, save_path=path, **controls
+    )
+    return path
+
+
+def _preview(value: str, limit: int = 60) -> str:
+    """One-line, length-bounded view of client text, for the log."""
+    text = " ".join(value.split())
+    return text if len(text) <= limit else text[: limit - 1] + "\u2026"
 
 
 def _check_reference_audio(raw_bytes: bytes) -> None:
@@ -753,8 +1096,8 @@ def _check_reference_audio(raw_bytes: bytes) -> None:
 if __name__ == "__main__":
     import uvicorn
 
-    host = os.getenv("VELVETVOICE_HOST", "0.0.0.0")
-    port = int(os.getenv("VELVETVOICE_PORT", "7500"))
+    host = os.getenv("VELVET_VOICE_HOST", "0.0.0.0")
+    port = int(os.getenv("VELVET_VOICE_PORT", "7500"))
     logger.info("Starting VelvetVoice REST API server on {}:{}", host, port)
     # Pass the app object directly instead of a module path string,
     # so this works regardless of how the file is invoked.

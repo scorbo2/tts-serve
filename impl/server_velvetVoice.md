@@ -5,7 +5,7 @@ Quick stats:
 - **Server script**: [server_velvetVoice.py](server_velvetVoice.py)
 - **GitHub**: https://github.com/ysharma3501/VelvetVoice
 - **Sample rate**: 48 kHz with the default `48k` codec (LavaSR-enhanced),
-  24 kHz with `VELVETVOICE_CODEC=24k` (the model's native rate, slightly
+  24 kHz with `VELVET_VOICE_CODEC=24k` (the model's native rate, slightly
   faster). `/capabilities` reports whichever one the server was started with.
 - **Notes**:
   - a **one-step flow-matching** stack on Pocket-TTS: an 18M ("small") or 7M
@@ -13,10 +13,15 @@ Quick stats:
     60x–600x realtime on GPU and 2x–20x on CPU; measured on an RTX 4070 the
     "small" bundle loads in about half a second and renders three seconds of
     audio in well under one.
-  - the **voice** comes from, in order: `audio_base64` (a reference clip,
-    cloned zero-shot), `voice` (one of the bundle's preset names), or the
-    bundle's default voice `alba`. `audio_base64` and `voice` together are a
-    `422`. `reference_audio` is therefore **optional** in capabilities.
+  - the **voice** comes from exactly one of: `audio_base64` (a reference clip,
+    cloned zero-shot), `voice_description` (a *written* description, built by
+    the engine's voice generator), `voice` (one of the bundle's preset names),
+    or the bundle's default voice `alba`. Only one of the three per request —
+    two is a `422` naming the pair. `reference_audio` is therefore **optional**
+    in capabilities.
+  - `emotion`/`gender`/`speed`/`pitch` apply to a `voice_description` voice and
+    to nothing else; with any other source they are a `422`, never an ignored
+    knob. See [Voice sources and their controls](#voice-sources-and-their-controls).
   - reference audio is **WAV only**. Every other engine in the fleet sniffs
     its reference through soundfile/librosa and takes MP3, OGG and FLAC; this
     one hands the path straight to `scipy.io.wavfile.read`
@@ -65,22 +70,89 @@ Quick stats:
     `peter_yearsley`, `rafael`, `stuart_bell`, `vera`). An unknown name is a
     `400` that lists what the bundle does offer.
 
-## Not exposed by this server
+## Voice sources and their controls
 
-The engine has two features behind its `load_mode` argument that this server
-leaves alone, because both mean loading an extra model into every deployment
-and this server runs the engine's own low-memory configuration
-(`load_mode="tts"`):
+`/synthesize` takes exactly one of `audio_base64`, `voice_description` or
+`voice` (two of them is a `422` that names the pair — the engine hands
+`use_voice()` a single argument, so a second source is ambiguous, not additive).
+The three `emotion`/`gender`/`speed`/`pitch` control pairs belong to
+`voice_description` **and to no other source**: `velvet_tts` reads them only
+while building a described voice (`velvet_tts/controls/search.py`), so sending
+`emotion` with a preset voice is a `422` rather than a knob that was quietly
+ignored. A preset or a cloned clip is exactly what it is.
 
-- **neural text normalization** (`velvet.normalize()`, `gen(auto_normalize=...)`)
-  — a llama.cpp GGUF that rewrites symbols and notation before synthesis.
-  Needs `load_mode="all"` or `"normalizer"`.
-- **text-prompted voice generation** (`velvet.generate_voice()`) — builds a
-  new voice from a written description. Needs `load_mode="all"` or
-  `"voice_gen"`, plus the sentence-transformers retriever and MioCodec.
+| Control | Range (engine's own `information/character_creation.md`) | Notes |
+| --- | --- | --- |
+| `emotion` | `angry`, `calm`, `disgust`, `fearful`, `happy`, `sad`, `surprise` | enum derived from `velvet_tts.controls.AVAILABLE`, not copied — an emotion the engine does not know can never be advertised here |
+| `emotion_strength` | 0.0–2.0 | engine: ~0.5 normal, 1–2 extreme; may shift timbre |
+| `gender` | `female`, `male` | the engine accepts no other spelling |
+| `gender_strength` | 0.0–1.0 | 1.0 is strict; lower blends toward neutral |
+| `speed` | 0.5–1.5 | higher is faster |
+| `pitch` | −5.0–5.0 | semitones, independent of `speed` |
 
-If you want either, the change is local: pass a different `load_mode` in
-`_get_runtime()` and wire the call. Everything else about the server stays.
+Only the controls you actually send reach the engine — an omitted one stays
+unset rather than being pinned to a default the engine might read differently.
+
+A described voice is built into a WAV and then cloned, so it reaches synthesis
+exactly like a client-supplied reference; the temp file is deleted when the
+request finishes.
+
+## Text normalization (`normalize_text`)
+
+Off by default, because it costs about 0.3–0.6 s per request. It is the
+engine's neural normalizer (a llama.cpp GGUF), and it is what makes symbols,
+math and formatted text speak correctly — measured here,
+`For x in [-3, 5), |2x - 1/2| <= 10.5.` became
+*"For x in the half-open interval from minus three to five, ..."*. Normalization
+runs **outside** the synthesis lock and is excluded from the reported `rtf`: it
+is a separate model with its own lock (`velvet_tts/text_normalizer/model_cpp.py`),
+so the wall-clock in a response is backbone time only.
+
+## Choosing what gets loaded: `VELVET_VOICE_LOAD_MODE`
+
+| Value | Backbone | Normalizer | Voice generator | `normalize_text` / `voice_description` |
+| --- | --- | --- | --- | --- |
+| `all` (default) | ✓ | ✓ | ✓ | available |
+| `tts` | ✓ | — | — | refused with a `422` |
+| `normalizer` | ✓ | ✓ | — | `normalize_text` only |
+| `voice_gen` | ✓ | — | ✓ | `voice_description` only |
+
+A server that cannot serve a field says so twice: in that field's
+`/capabilities` description ("Unavailable on this instance…") and in the `422`,
+which names the variable to change. That is deliberate — the engine's own
+`RuntimeError` ("VoiceLibrary was not loaded") would otherwise arrive as a `500`.
+
+`load_mode` does **not** cover the voice generator's own retriever
+(`ibm-granite/granite-embedding-small-english-r2`) or decoder
+(`Aratako/MioCodec-25Hz-24kHz`): those are cached lazily *inside*
+`generate_voice()`, so the **first `voice_description` request on a fresh box
+pulls several hundred further megabytes inside the request** and took 3.2 s
+here versus 0.12 s afterwards. The server logs a reminder of this at startup.
+It deliberately does not pre-warm them: pre-warming would charge every
+deployment for RAM only described voices need (~1.3 GB more VRAM once loaded).
+
+## Performance and memory
+
+Measured on one RTX 4070 (12 GB), bundle `small`, codec `48k`, one request at a
+time, `load_mode=all`, everything already downloaded. `time` is the response's
+own `time_used` (backbone only — see the normalization note above); `vram` is
+`nvidia-smi`, which includes ~0.4 GB of desktop compositor on this box.
+
+| Request | time | RTF | vram |
+| --- | --- | --- | --- |
+| first preset-voice request | 0.48 s | 0.209 | 1.2 GB |
+| later preset-voice requests | 0.065–0.082 s | 0.028–0.036 | 1.2 GB |
+| first `voice_description` request | 3.16 s | 1.584 | 2.3 GB |
+| later `voice_description` requests | 0.124 s | 0.043 | 2.6 GB |
+| `normalize_text` request | 0.098–0.125 s (0.4–0.7 s wall-clock) | 0.014–0.019 | 2.5 GB |
+| clone from a 13 s reference | 0.110 s | 0.053 | 2.7 GB |
+| host RSS once the generator has been used | — | — | 3.9 GB |
+| an idle `load_mode=tts` instance | — | — | 0.97 GB total |
+
+So: if nothing sends `voice_description`, run `load_mode=tts` or `normalizer`
+and the whole engine sits at roughly half a gigabyte of VRAM. `seed` is
+reproducible here — two requests with `seed: 7` returned byte-identical audio.
+
 
 ## Installation
 
@@ -131,7 +203,7 @@ either takes effect on the next server start.
 By default, `0.0.0.0` is used. To force a local-only server:
 
 ```
-export VELVETVOICE_HOST=127.0.0.1
+export VELVET_VOICE_HOST=127.0.0.1
 python impl/server_velvetVoice.py
 ```
 
@@ -140,7 +212,7 @@ python impl/server_velvetVoice.py
 By default, `7500` is used. To choose a different port:
 
 ```
-export VELVETVOICE_PORT=8500
+export VELVET_VOICE_PORT=8500
 python impl/server_velvetVoice.py
 ```
 
@@ -150,7 +222,7 @@ Unlike LuxTTS, this engine really does address an ordinal — it builds
 `torch.device(device)` and keeps `.index` — so:
 
 ```
-export VELVETVOICE_DEVICE=cuda:1
+export VELVET_VOICE_DEVICE=cuda:1
 python impl/server_velvetVoice.py
 ```
 
@@ -162,18 +234,18 @@ unavailable `cuda` is a startup error, not a quiet move to CPU.
 ### Small vs mini, and 48 kHz vs 24 kHz
 
 ```
-export VELVETVOICE_BUNDLE=mini    # 7M instead of 18M: lower quality, less RAM
-export VELVETVOICE_CODEC=24k      # skip the LavaSR enhancer: 24 kHz, a bit faster
+export VELVET_VOICE_BUNDLE=mini    # 7M instead of 18M: lower quality, less RAM
+export VELVET_VOICE_CODEC=24k      # skip the LavaSR enhancer: 24 kHz, a bit faster
 python impl/server_velvetVoice.py
 ```
 
-`VELVETVOICE_FLOW_GAIN` (default `1.1`) is the conditioning gain baked into
+`VELVET_VOICE_FLOW_GAIN` (default `1.1`) is the conditioning gain baked into
 the flow network at load time; the engine's README suggests `0.8`–`1.2` and
 notes that higher can be more creative.
 
 ### Where the download goes
 
-`VELVETVOICE_CACHE_DIR` (default `velvet_models`) is resolved against the
+`VELVET_VOICE_CACHE_DIR` (default `velvet_models`) is resolved against the
 server's working directory, so start the server from wherever you want the
 ~500 MB bundle to land.
 
@@ -185,3 +257,35 @@ engine's conditioned voice and **discards its CUDA-graph/KV runtimes**;
 lock of its own, but that is not the same thing as making the *pair* atomic —
 two overlapping requests would otherwise switch each other's voice
 mid-generation.
+
+Building a **described voice** happens inside the same lock. The engine's voice
+generator has no lock anywhere in `velvet_tts/controls/` and drives
+process-wide cached `SentenceTransformer` and MioCodec instances
+(`controls/search.py`), so running it beside another request's generation would
+both race those models and overlap two GPU jobs — the thing the lock exists to
+prevent. `normalize_text` is the exception and runs outside it: that model owns
+a lock of its own.
+
+## Gotchas
+
+- **`VELVET_VOICE_DEVICE=cuda:0` is not the same as `cuda`.** The engine does
+  `if self.device == 'cuda:0': batch_size = 32` (`velvet_tts/pipeline.py`) — an
+  exact string match, so naming the first GPU explicitly silently changes the
+  engine's batch size and its memory profile. `cuda` (which resolves to GPU 0
+  anyway) keeps the default batch size of 1.
+- **A reference clip that is not speech can fail as a `500`.** The engine's own
+  generation guard fires on a reference it cannot lock onto
+  (`Generation reached its safety limit before EOS for batch rows [0]` — hit
+  here with a 10 s sine tone). That is the engine refusing nonsense, not a
+  client-correctable input shape, so it is not mapped to a `400`; send a real
+  voice.
+- **WAV subtypes other than PCM16 are fine.** The container is what is checked;
+  `scipy.io.wavfile` reads float and 24-bit WAVs and the engine normalizes them
+  (`velvet_tts/_audio.py`), so a 48 kHz float reference works.
+- **Staging leftovers.** Reference clips and generated described voices land in
+  `temp_audio_dir("velvet_voice_rest_api")` (under `$TMPDIR`) and are deleted
+  per request. A killed worker can leave a file behind; wiping that directory
+  reclaims the disk and nothing else depends on the names.
+- **First described voice is slow, then fast.** See
+  [Choosing what gets loaded](#choosing-what-gets-loaded-velvet_voice_load_mode):
+  3.2 s then 0.12 s on this box, because the retriever and codec load lazily.

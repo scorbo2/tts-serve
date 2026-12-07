@@ -18,6 +18,7 @@ Two engine quirks are pinned here because they are the ones a client hits:
 import os
 import subprocess
 import sys
+import threading
 
 import pytest
 from fastapi.testclient import TestClient
@@ -298,8 +299,25 @@ class _FakeTTS:
 
 
 class _FakeEngine:
+    """Stands in for the loaded engine: ``tts.*`` plus the two extras."""
+
     def __init__(self):
         self.tts = _FakeTTS()
+        self.normalized = []
+        self.voice_requests = []
+
+    def normalize(self, text):
+        self.normalized.append(text)
+        return f"NORMALIZED({text})"
+
+    def generate_voice(self, description, save_path="text_voice.wav", **controls):
+        # The real generator decodes a voice, writes it to save_path, and
+        # returns that path; the fake records the call and returns the path it
+        # was given.  No bytes are written: cleanup_temp() treats a missing
+        # file as success, and what matters here is which path reaches
+        # use_voice() and which controls reached the generator.
+        self.voice_requests.append((description, save_path, controls))
+        return save_path
 
 
 @pytest.fixture
@@ -528,14 +546,14 @@ def test_defaults_are_the_documented_ones():
 
 def test_mini_bundle_selects_the_seven_million_model():
     result = _import_with_env(
-        print_expr="(s.MODEL_LABEL, s.SAMPLE_RATE)", VELVETVOICE_BUNDLE="mini"
+        print_expr="(s.MODEL_LABEL, s.SAMPLE_RATE)", VELVET_VOICE_BUNDLE="mini"
     )
     assert result.returncode == 0, result.stderr
     assert result.stdout.strip() == "('YatharthS/VelvetVoice-mini', 48000)"
 
 
 def test_24k_codec_halves_the_sample_rate():
-    result = _import_with_env(print_expr="s.SAMPLE_RATE", VELVETVOICE_CODEC="24k")
+    result = _import_with_env(print_expr="s.SAMPLE_RATE", VELVET_VOICE_CODEC="24k")
     assert result.returncode == 0, result.stderr
     assert result.stdout.strip() == "24000"
 
@@ -543,11 +561,11 @@ def test_24k_codec_halves_the_sample_rate():
 @pytest.mark.parametrize(
     "env_var,bad_value",
     [
-        ("VELVETVOICE_BUNDLE", "nano"),
-        ("VELVETVOICE_CODEC", "96k"),
-        ("VELVETVOICE_FLOW_GAIN", "0"),
-        ("VELVETVOICE_FLOW_GAIN", "abc"),
-        ("VELVETVOICE_CACHE_DIR", "   "),
+        ("VELVET_VOICE_BUNDLE", "nano"),
+        ("VELVET_VOICE_CODEC", "96k"),
+        ("VELVET_VOICE_FLOW_GAIN", "0"),
+        ("VELVET_VOICE_FLOW_GAIN", "abc"),
+        ("VELVET_VOICE_CACHE_DIR", "   "),
     ],
 )
 def test_bad_config_fails_fast_at_import(env_var, bad_value):
@@ -559,13 +577,444 @@ def test_bad_config_fails_fast_at_import(env_var, bad_value):
 def test_device_index_is_passed_through_to_the_engine():
     # The engine builds torch.device(device) and keeps .index, so an ordinal
     # really addresses a second GPU -- unlike LuxTTS, which hard-codes 0.
-    result = _import_with_env(print_expr="s.DEVICE", VELVETVOICE_DEVICE="cuda:1")
+    result = _import_with_env(print_expr="s.DEVICE", VELVET_VOICE_DEVICE="cuda:1")
     assert result.returncode == 0, result.stderr
     assert result.stdout.strip() == "cuda:1"
 
 
 def test_unsupported_device_family_fails_fast():
     # The engine rejects anything that is not cpu or cuda -- MPS included.
-    result = _import_with_env(VELVETVOICE_DEVICE="mps")
+    result = _import_with_env(VELVET_VOICE_DEVICE="mps")
     assert result.returncode != 0
-    assert "VELVETVOICE_DEVICE" in result.stderr
+    assert "VELVET_VOICE_DEVICE" in result.stderr
+
+# ---------------------------------------------------------------------------
+# /capabilities: the described-voice controls and the normalizer
+# ---------------------------------------------------------------------------
+
+
+def test_capabilities_controlEnums_mirrorTheEngineVocabulary(client):
+    # The emotion/gender enums are split out of the engine's own single
+    # control tuple (velvet_tts.controls.AVAILABLE), not copied: an emotion the
+    # engine does not know must never be advertised here, and one it does know
+    # must never 422.
+    by_name = {p["name"]: p for p in client.get("/capabilities").json()["parameters"]}
+    import velvet_tts.controls as engine_controls
+
+    assert set(srv.GENDERS) <= set(engine_controls.AVAILABLE)
+    assert set(srv.EMOTIONS) == set(engine_controls.AVAILABLE) - set(srv.GENDERS)
+    assert by_name["emotion"]["enum"] == list(srv.EMOTIONS)
+    assert by_name["gender"]["enum"] == list(srv.GENDERS)
+    # Both declared in sorted order, the way canonical_language_codes() pins
+    # the language enums: CPython hashes Literal by the frozenset of its args,
+    # so a shared member set in a different order would let import order
+    # decide what /capabilities advertises (test_enum_contract.py).
+    assert list(srv.EMOTIONS) == sorted(srv.EMOTIONS)
+    assert list(srv.GENDERS) == sorted(srv.GENDERS)
+
+
+def test_capabilities_voice_controls_are_optional_advanced_numbers(client):
+    by_name = {p["name"]: p for p in client.get("/capabilities").json()["parameters"]}
+    for name in ("voice_description", "emotion", "emotion_strength", "gender",
+                 "gender_strength", "speed", "pitch", "normalize_text"):
+        assert by_name[name]["required"] is False, name
+    # Numbers get the engine's documented envelope and an advance flag: they
+    # only mean anything next to a description, so a generated form should not
+    # put them on the front page.
+    assert by_name["speed"]["advanced"] is True
+    assert by_name["speed"]["min"] == srv.SPEED_MIN
+    assert by_name["speed"]["max"] == srv.SPEED_MAX
+    assert by_name["pitch"]["min"] == srv.PITCH_MIN
+    assert by_name["pitch"]["max"] == srv.PITCH_MAX
+    assert by_name["emotion_strength"]["step"] == 0.1
+    assert by_name["emotion_strength"]["advanced"] is True
+
+
+def test_capabilities_normalize_text_defaults_to_off(client):
+    # The normalizer costs ~0.4 s per request; nobody should pay for it by
+    # default, and the document has to agree with the schema default.
+    by_name = {p["name"]: p for p in client.get("/capabilities").json()["parameters"]}
+    assert by_name["normalize_text"]["type"] == "boolean"
+    assert by_name["normalize_text"]["default"] is False
+
+
+def test_capabilities_advertise_three_optional_voice_sources(client):
+    by_name = {p["name"]: p for p in client.get("/capabilities").json()["parameters"]}
+    assert by_name["voice_description"]["required"] is False
+    assert by_name["voice_description"]["type"] == "string"
+    assert "Mutually exclusive" in by_name["voice_description"]["description"]
+    # The exclusivity note has to name all three, or a client reading only the
+    # `voice` field would never learn a description was available.
+    for name in ("audio_base64", "voice"):
+        assert "voice_description" in by_name[name]["description"]
+
+
+# ---------------------------------------------------------------------------
+# POST /synthesize: schema coherence of the voice controls (422)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("emotion", ["outraged", "MALE", "sadness", "", "happy-ish"])
+def test_unknown_emotion_rejected(client, emotion):
+    assert _post(client, _payload(voice_description="an old sailor",
+                                  emotion=emotion)).status_code == 422
+
+
+@pytest.mark.parametrize("gender", ["neutral", "Female", "f"])
+def test_unknown_gender_rejected(client, gender):
+    assert _post(client, _payload(voice_description="an old sailor",
+                                  gender=gender)).status_code == 422
+
+
+@pytest.mark.parametrize("speed", [0.4, 1.51, 12.0, -1.0])
+def test_speed_outside_the_documented_envelope_rejected(client, speed):
+    # The engine itself accepts speed=99 and simply sounds like it; the schema
+    # is the only thing holding the envelope information/character_creation.md
+    # documents.
+    assert _post(client, _payload(voice_description="an old sailor",
+                                  speed=speed)).status_code == 422
+
+
+@pytest.mark.parametrize("pitch", [-5.1, 5.1, 440.0])
+def test_pitch_outside_the_documented_envelope_rejected(client, pitch):
+    assert _post(client, _payload(voice_description="an old sailor",
+                                  pitch=pitch)).status_code == 422
+
+
+@pytest.mark.parametrize("strength", [-0.1, 2.1, 40.0])
+def test_emotion_strength_outside_the_documented_range_rejected(client, strength):
+    assert _post(client, _payload(voice_description="an old sailor", emotion="angry",
+                                  emotion_strength=strength)).status_code == 422
+
+
+@pytest.mark.parametrize("strength", [-0.01, 1.5])
+def test_gender_strength_outside_the_documented_range_rejected(client, strength):
+    assert _post(client, _payload(voice_description="an old sailor", gender="male",
+                                  gender_strength=strength)).status_code == 422
+
+
+@pytest.mark.parametrize("control,value", [
+    ("emotion", "happy"),
+    ("gender", "male"),
+    ("speed", 1.1),
+    ("pitch", 1.0),
+])
+def test_voice_generator_control_without_a_description_rejected(client, control, value):
+    # The engine reads these only inside generate_voice(): accepting them
+    # without a description would let a client believe its voice was angry when
+    # nothing in the request could have made it so.
+    response = _post(client, _payload(**{control: value}))
+    assert response.status_code == 422
+    assert "requires voice_description" in str(response.json()["detail"])
+
+
+def test_emotion_strength_without_emotion_rejected(client):
+    response = _post(client, _payload(voice_description="an old sailor",
+                                      emotion_strength=1.5))
+    assert response.status_code == 422
+    assert "emotion_strength requires emotion" in str(response.json()["detail"])
+
+
+def test_gender_strength_without_gender_rejected(client):
+    response = _post(client, _payload(voice_description="an old sailor",
+                                      gender_strength=0.5))
+    assert response.status_code == 422
+    assert "gender_strength requires gender" in str(response.json()["detail"])
+
+
+def test_empty_voice_description_rejected(client):
+    assert _post(client, _payload(voice_description="")).status_code == 422
+
+
+@pytest.mark.parametrize("normalize_text", ["maybe", "sure", "affirmative", 3, 2.5])
+def test_non_boolean_normalize_text_rejected(client, normalize_text):
+    # Not coercible to a bool (pydantic lax mode accepts "yes"/"true"/"1" and
+    # even "y"/"t", so the values here are deliberately none of those).
+    assert _post(client, _payload(normalize_text=normalize_text)).status_code == 422
+
+
+@pytest.mark.parametrize("extra", [
+    {"voice": "anna"},
+    {"voice_description": "an old sailor"},
+])
+def test_clip_plus_another_voice_source_rejected(client, extra):
+    response = _post(client, _clip_payload(**extra))
+    assert response.status_code == 422
+    assert "mutually exclusive" in str(response.json()["detail"])
+
+
+def test_preset_and_described_voice_together_rejected(client):
+    response = _post(client, _payload(voice="anna",
+                                      voice_description="an old sailor"))
+    assert response.status_code == 422
+    # The message names the two that clashed, not a generic complaint.
+    detail = str(response.json()["detail"])
+    assert "voice_description" in detail and "voice" in detail
+
+
+def test_all_three_voice_sources_rejected_with_the_names_named(client):
+    response = _post(client, _clip_payload(voice="anna",
+                                           voice_description="an old sailor"))
+    assert response.status_code == 422
+    detail = str(response.json()["detail"])
+    for name in ("audio_base64", "voice_description", "voice"):
+        assert name in detail
+
+
+# ---------------------------------------------------------------------------
+# load_mode: a component this process did not load is a 422, not a 500
+# ---------------------------------------------------------------------------
+
+
+def test_voice_description_is_422_when_the_generator_is_not_loaded(
+    client, monkeypatch
+):
+    monkeypatch.setattr(srv, "VOICE_GENERATOR_LOADED", False)
+    response = _post(client, _payload(voice_description="an old sailor"))
+    assert response.status_code == 422
+    detail = str(response.json()["detail"])
+    # Names the knob to change rather than the engine's RuntimeError.
+    assert "VELVET_VOICE_LOAD_MODE" in detail
+    assert "voice_description" in detail
+
+
+def test_normalize_text_is_422_when_the_normalizer_is_not_loaded(client, monkeypatch):
+    monkeypatch.setattr(srv, "NORMALIZER_LOADED", False)
+    response = _post(client, _payload(normalize_text=True))
+    assert response.status_code == 422
+    assert "VELVET_VOICE_LOAD_MODE" in str(response.json()["detail"])
+
+
+def test_the_other_voice_sources_still_work_when_only_the_backbone_is_loaded(
+    client, fake_engine, monkeypatch
+):
+    monkeypatch.setattr(srv, "VOICE_GENERATOR_LOADED", False)
+    monkeypatch.setattr(srv, "NORMALIZER_LOADED", False)
+    assert _post(client, _payload(voice="anna")).status_code == 200
+    assert fake_engine.tts.voices_requested == ["anna"]
+
+
+# ---------------------------------------------------------------------------
+# Described voices through the handler
+# ---------------------------------------------------------------------------
+
+
+def test_synthesize_described_voice_is_generated_then_cloned(client, fake_engine):
+    assert _post(client, _payload(voice_description="a warm friendly narrator")).status_code == 200
+    # The generator's output path is what the engine is then asked to clone:
+    # a described voice reaches synthesis exactly like a client-supplied clip.
+    assert len(fake_engine.voice_requests) == 1
+    generated_path = fake_engine.voice_requests[0][1]
+    assert fake_engine.tts.voices_requested == [generated_path]
+    assert generated_path.endswith("_voice.wav")
+
+
+def test_synthesize_described_voice_controls_are_forwarded_only_when_given(
+    client, fake_engine
+):
+    assert _post(client, _payload(voice_description="a gruff boatswain")).status_code == 200
+    assert fake_engine.voice_requests[0][2] == {}
+
+    assert _post(
+        client,
+        _payload(
+            voice_description="a gruff boatswain",
+            emotion="angry",
+            emotion_strength=1.5,
+            gender="male",
+            gender_strength=0.8,
+            speed=1.2,
+            pitch=-2.0,
+        ),
+    ).status_code == 200
+    assert fake_engine.voice_requests[1][2] == {
+        "emotion": "angry",
+        "emotion_strength": 1.5,
+        "gender": "male",
+        "gender_strength": 0.8,
+        "speed": 1.2,
+        "pitch": -2.0,
+    }
+
+
+def test_synthesize_described_voice_file_is_cleaned_up(client, fake_engine, monkeypatch):
+    removed = []
+    monkeypatch.setattr(srv, "cleanup_temp", removed.append)
+    assert _post(client, _payload(voice_description="a warm friendly narrator")).status_code == 200
+    assert removed == [fake_engine.voice_requests[0][1]]
+
+
+def test_synthesize_described_voice_file_is_cleaned_up_when_generation_fails(
+    client, fake_engine, monkeypatch
+):
+    removed = []
+    monkeypatch.setattr(srv, "cleanup_temp", removed.append)
+
+    def boom(*_a, **_k):
+        raise RuntimeError("codec exploded")
+
+    monkeypatch.setattr(fake_engine.tts, "generate", boom)
+    assert _post(client, _payload(voice_description="a warm friendly narrator")).status_code == 500
+    assert len(removed) == 1
+
+
+class _LockTracker:
+    """Stand-in for ``_synthesis_lock`` that records whether it is held."""
+
+    def __init__(self):
+        self._inner = threading.Lock()
+        self.held = False
+
+    def __enter__(self):
+        self._inner.acquire()
+        self.held = True
+        return self
+
+    def __exit__(self, *_exc):
+        self.held = False
+        self._inner.release()
+        return False
+
+
+def test_described_voice_is_built_inside_the_synthesis_lock(
+    client, fake_engine, monkeypatch
+):
+    # The engine's voice generator has no lock of its own anywhere in
+    # velvet_tts/controls/ and drives process-wide cached SentenceTransformer
+    # and MioCodec instances, so running it beside another request's generation
+    # would both race those models and overlap two GPU jobs.  It therefore has
+    # to happen inside this server's lock -- a rule that is invisible to every
+    # other test here because the fake engine does not care.
+    tracker = _LockTracker()
+    held_while_generating = []
+    monkeypatch.setattr(srv, "_synthesis_lock", tracker)
+
+    def record(description, save_path="text_voice.wav", **controls):
+        held_while_generating.append(tracker.held)
+        fake_engine.voice_requests.append((description, save_path, controls))
+        return save_path
+
+    monkeypatch.setattr(fake_engine, "generate_voice", record)
+
+    assert _post(client, _payload(voice_description="a warm friendly narrator")).status_code == 200
+    assert held_while_generating == [True]
+
+
+def test_normalize_text_runs_without_holding_the_synthesis_lock(
+    client, fake_engine, monkeypatch
+):
+    # The mirror image of the test above: the normalizer owns a Lock
+    # (velvet_tts/text_normalizer/model_cpp.py), so making other requests queue
+    # behind its ~0.4 s would be pure cost.
+    tracker = _LockTracker()
+    held_while_normalizing = []
+    monkeypatch.setattr(srv, "_synthesis_lock", tracker)
+
+    def record(text):
+        held_while_normalizing.append(tracker.held)
+        fake_engine.normalized.append(text)
+        return "NORMALIZED"
+
+    monkeypatch.setattr(fake_engine, "normalize", record)
+
+    assert _post(client, _payload(normalize_text=True)).status_code == 200
+    assert held_while_normalizing == [False]
+
+
+def test_synthesize_normalize_text_normalizes_the_text_that_reaches_the_engine(
+    client, fake_engine
+):
+    assert _post(client, _payload(normalize_text=True)).status_code == 200
+    assert fake_engine.normalized == ["Hello there"]
+    assert fake_engine.tts.generations[0][0] == ["NORMALIZED(Hello there)"]
+
+
+def test_synthesize_does_not_normalize_unless_asked(client, fake_engine):
+    assert _post(client, _payload()).status_code == 200
+    assert fake_engine.normalized == []
+    assert fake_engine.tts.generations[0][0] == ["Hello there"]
+
+
+def test_synthesize_voice_generator_failure_is_500_naming_the_request(
+    client, fake_engine, monkeypatch
+):
+    def refuse(**_kw):
+        raise RuntimeError("VoiceLibrary was not loaded")
+
+    monkeypatch.setattr(fake_engine, "generate_voice", refuse)
+    response = _post(client, _payload(voice_description="a warm friendly narrator"))
+    assert response.status_code == 500
+    assert "[fid " in response.json()["detail"]
+
+
+# ---------------------------------------------------------------------------
+# load_mode configuration (import-time)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "load_mode,expected",
+    [
+        ("all", (True, True)),
+        ("tts", (False, False)),
+        ("normalizer", (True, False)),
+        ("voice_gen", (False, True)),
+    ],
+)
+def test_load_mode_decides_which_extras_the_process_can_serve(load_mode, expected):
+    result = _import_with_env(
+        print_expr="(s.NORMALIZER_LOADED, s.VOICE_GENERATOR_LOADED)",
+        VELVET_VOICE_LOAD_MODE=load_mode,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == str(expected)
+
+
+def test_load_mode_defaults_to_all():
+    result = _import_with_env(print_expr="s.LOAD_MODE")
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "all"
+
+
+def test_a_tts_only_instance_says_so_in_its_field_descriptions():
+    # /capabilities is derived from the model, so a server that would 422 on a
+    # field must also say so in that field's description -- otherwise the
+    # document advertises a knob the instance refuses.  Every field tied to the
+    # voice generator is covered, not just the description itself: a client
+    # rendering `emotion` alone would otherwise see no warning at all.
+    print_expr = (
+        'all("Unavailable on this instance" in p.description '
+        'for p in s.CAPABILITIES.parameters if p.name in '
+        '{"voice_description", "normalize_text", "emotion", "emotion_strength", '
+        '"gender", "gender_strength", "speed", "pitch"})'
+    )
+    result = _import_with_env(
+        print_expr=print_expr,
+        VELVET_VOICE_LOAD_MODE="tts",
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "True"
+
+
+def test_a_default_instance_does_not_apologise():
+    result = _import_with_env(
+        print_expr=(
+            "any('Unavailable on this instance' in p.description for p in "
+            "s.CAPABILITIES.parameters)"
+        )
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "False"
+
+
+@pytest.mark.parametrize(
+    "env_var,bad_value",
+    [
+        ("VELVET_VOICE_LOAD_MODE", "everything"),
+        ("VELVET_VOICE_LOAD_MODE", ""),
+    ],
+)
+def test_bad_load_mode_fails_fast_at_import(env_var, bad_value):
+    result = _import_with_env(**{env_var: bad_value})
+    assert result.returncode != 0
+    assert env_var in result.stderr

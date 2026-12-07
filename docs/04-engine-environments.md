@@ -449,9 +449,12 @@ It was verified on a desktop (RTX 4070 12 GB, Python 3.12.3):
   otherwise ("the requested Python version (>=3.10) does not satisfy
   Python>=3.12"). The failure is loud at resolution time, not silent, so the
   floor is written down in the pyproject rather than discovered.
-- First start downloaded one file (`tts_backbone/velvet_small.pt`, ~500 MB)
-  into `VELVETVOICE_CACHE_DIR`; the server loads `load_mode="tts"`, so the
-  normalizer GGUF and the voice-generator weights are never fetched.
+- First start downloads four files into `VELVET_VOICE_CACHE_DIR`: the backbone
+  (`tts_backbone/velvet_small.pt`, ~500 MB), the normalizer GGUF, and the voice
+  generator's `references.pt` / `transforms.pt`. That is what the server's
+  default `VELVET_VOICE_LOAD_MODE=all` asks the engine to load; `load_mode=tts`
+  downloads the backbone alone and holds about half the VRAM (see
+  [server_velvetVoice.md](../impl/server_velvetVoice.md)).
 - `/health` reported `VelvetVoice / YatharthS/VelvetVoice-small / cuda / 1.6`;
   the live `/capabilities` was byte-identical to the committed snapshot.
 - Preset-voice synthesis (curl): 3 s of 48 kHz WAV in 0.5 s wall-clock
@@ -460,9 +463,24 @@ It was verified on a desktop (RTX 4070 12 GB, Python 3.12.3):
 - Cloning via `tools/speak.py --ref-audio` produced a 48 kHz clip at
   RTF ≈ 0.04; the staged temp clip was deleted on the way out, as designed
   (the engine caches nothing by path).
+- Re-verified after the `voice_description` / `normalize_text` merge, same env,
+  `load_mode=all` by default: a described voice with `emotion`/`gender`/`speed`
+  ran in 3.2 s cold and 0.12 s warm (+1.3 GB VRAM once the generator's own
+  retriever and codec load), `normalize_text` cost ~0.3–0.6 s and is excluded
+  from the reported `rtf`, a 45 s reference was a `400`, and a 40 s reference
+  paired with a long text was a `400` naming the shared KV budget. With
+  `VELVET_VOICE_LOAD_MODE=tts` the same code refused `voice_description` and
+  `normalize_text` with `422`s naming the variable, and preset voices still
+  worked.
 
 Decisions taken while implementing:
 
+- **The server's env prefix is `VELVET_VOICE_`, not `VELVETVOICE_`**, and the
+  env's `env-prefix` says so while the directory stays `velvetvoice`: every
+  other multi-word engine in the fleet spells its prefix with underscores
+  (`POCKET_TTS_`, `LUX_TTS_`, `KITTEN_TTS_`, `DOTS_TTS_`), and `env-prefix`
+  exists precisely because prefixes and directory names are allowed to
+  disagree.
 - **No torch overrides or indexes.** The engine declares no torch or
   torchaudio requirement at all — both arrive through `pocket-tts`,
   `sentence-transformers` and `pedalboard` — and declares no index settings,
@@ -509,8 +527,9 @@ Decisions taken while implementing:
    - `tools/speak.py` synthesizes audio;
    - the full test suite still passes.
 6. Document it: add an "Alternative: from a local <Engine> git checkout (uv)"
-   section to `impl/server_<name>.md`, and list the new directory in the `envs/`
-   bullet of `AGENTS.md`.
+   section to `impl/server_<name>.md`, and add the engine to the "Done so far"
+   line below. `AGENTS.md` deliberately does not enumerate the `envs/`
+   directories — that list rots, and this file is its home.
 
 Done so far: OmniVoice, Chatterbox, KittenTTS, and VelvetVoice. Remaining
 candidates, from the current install docs:

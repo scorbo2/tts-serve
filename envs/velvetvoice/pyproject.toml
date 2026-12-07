@@ -61,8 +61,8 @@ dependencies = [
 # Server started by tools/serve.py (path relative to the repo root).
 server = "impl/server_velvetVoice.py"
 # Prefix of the server's <PREFIX>_HOST / <PREFIX>_PORT variables; lets
-# `tools/serve.py velvetvoice --host H --port N` set VELVETVOICE_HOST / VELVETVOICE_PORT.
-env-prefix = "VELVETVOICE"
+# `tools/serve.py velvetvoice --host H --port N` set VELVET_VOICE_HOST / VELVET_VOICE_PORT.
+env-prefix = "VELVET_VOICE"
 
 [tool.uv]
 package = false
