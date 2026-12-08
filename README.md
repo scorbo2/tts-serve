@@ -39,6 +39,7 @@ Suggest a new one on the [project issues page](https://github.com/scorbo2/tts-se
 - [Ming 3 TTS (MoE)](impl/server_ming3TTS_moe.md)
 - [Audio8 TTS (Realistic Air)](impl/server_audio8TTS.md)
 - [KittenTTS 2](impl/server_kittenTTS.md)
+- [VelvetVoice](impl/server_velvetVoice.md)
 
 ## Quickstart
 
@@ -212,7 +213,7 @@ supplementing it with a newer/supplemental one. This avoids code/spec drift over
   - Update new-tts-engine skill a little (#42)
 - **2026-09-27** [v1.4]
   - Added support for BreezeBlue (#20)
-- **2026-11-30** (v1.5)
+- **2026-11-30** [v1.5]
   - Added support for Ming 3 TTS: 0.5b dense and 7.9B MoE ("tiny") voice
     cloning, two servers (the engine's two checkpoints pin conflicting
     dependencies)
@@ -246,3 +247,9 @@ supplementing it with a newer/supplemental one. This avoids code/spec drift over
   - Trim down `AGENTS.md` by a lot (it read like a Russian novel) (#83)
   - Add GitHub links to all server doc pages (#69)
   - Add workaround note for known Ming3-TTS issue on Blackwell cards (#93)
+- **2026-12-07** [v1.6]
+  - Added support for VelvetVoice (#97)
+  - Cleanup: numeric and boolean env knobs go through one shared parser now, so
+    a mistyped `<PREFIX>_PORT`, `LUX_TTS_THREADS` or `POCKET_TTS_QUANTIZE` names
+    its variable and refuses to start the server. Flag knobs no longer read an
+    unrecognised value (`=ture`) as "off" (#100)

@@ -19,7 +19,7 @@ from fastapi.testclient import TestClient
 
 import _bootstrap
 import server_pocketTTS as srv
-from helpers import b64, load_snapshot, make_wav_bytes
+from helpers import b64, finalStderrLine, load_snapshot, make_wav_bytes
 
 
 @pytest.fixture(scope="module")
@@ -355,13 +355,30 @@ def test_model_name_selects_the_language_code():
 def test_bad_model_name_fails_fast():
     result = _import_with_env(POCKET_TTS_MODEL="klingon")
     assert result.returncode != 0
-    assert "POCKET_TTS_MODEL" in result.stderr
+    assert "POCKET_TTS_MODEL" in finalStderrLine(result)
 
 
 def test_bad_quantize_value_fails_fast():
-    result = _import_with_env(POCKET_TTS_QUANTIZE="yes")
+    # GIVEN a flag value outside the shared vocabulary.  "yes" was the junk
+    # value this test used before issue #100: POCKET_TTS_QUANTIZE accepted only
+    # 0/1, whereas the shared flag grammar now accepts it (see
+    # test_quantize_accepts_the_shared_flag_spellings).
+    result = _import_with_env(POCKET_TTS_QUANTIZE="maybe")
     assert result.returncode != 0
-    assert "POCKET_TTS_QUANTIZE" in result.stderr
+    assert "POCKET_TTS_QUANTIZE" in finalStderrLine(result)
+
+
+@pytest.mark.parametrize("spelling", ["1", "yes", "on", "TRUE", " 1 "])
+def test_quantize_accepts_the_shared_flag_spellings(spelling):
+    # GIVEN the flag written as a word, or padded by an env file,
+    # WHEN the module is imported,
+    # THEN it is on: this server used to accept "0"/"1" alone, so this is the
+    # fleet-wide vocabulary made visible.
+    result = _import_with_env(
+        print_expr="s.QUANTIZE", POCKET_TTS_QUANTIZE=spelling
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "True", spelling
 
 
 # ---------------------------------------------------------------------------

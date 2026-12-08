@@ -18,7 +18,7 @@ from fastapi.testclient import TestClient
 
 import _bootstrap
 import server_kittenTTS as srv
-from helpers import b64, load_snapshot, make_wav_bytes
+from helpers import b64, finalStderrLine, load_snapshot, make_wav_bytes
 
 
 @pytest.fixture(scope="module")
@@ -562,4 +562,4 @@ def test_import_with_bad_env_var_fails_fast(env_name, bad_value):
         timeout=60,
     )
     assert result.returncode != 0
-    assert env_name in result.stderr
+    assert env_name in finalStderrLine(result)

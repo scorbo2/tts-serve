@@ -21,6 +21,7 @@ Clients: `speak.py` example command-line script (bundled in this repo), `TalkWit
 | D8 *(amended 2026-11-14)* | **Device-string grammar is shared; device probing is not.** `tts_engine_common.devices.parse_device()` validates `<family>` / `<family>:<index>` at import time; the `torch.cuda` availability/ordinal check stays in each server and runs at model-load time. | Twelve servers hand-rolled the same grammar three different ways, and none checked that an accepted `cuda:<index>` exists — a typo or an out-of-range GPU index bought a multi-GB checkpoint download before a C++ assert. Grammar needs no torch (D7); probing does. §5.1. |
 | D9 *(added 2026-11-28)* | **The output WAV encoder is shared** (`tts_engine_common.audio.numpy_to_wav_bytes`); the engine-specific tensor → numpy hop stays in each server. NumPy/soundfile are imported *inside* the function bodies, so importing the package still needs neither. | Fifteen servers carried fifteen copies of "clip to [-1, 1], hand to soundfile", and exactly one of them had learned that `np.clip(nan)` is still `nan` and that libsndfile writes non-finite floats at digital full scale — so fourteen servers shipped a codec hiccup as full-scale clicks. Same disease as D7/D8: share the mechanism, keep the shape local. §5.2. |
 | D10 *(added 2026-11-28)* | **The `fid` is minted at request entry** (`tts_engine_common.new_request_id()`, first statement of `synthesize()`), prefixes every log line that request writes, and closes every 500 detail it raises. | Fifteen servers minted the id in the `SynthesisResponse(...)` call at the end, so under concurrency the `Synthesizing:` / `Synthesis complete:` blocks were unattributable and a 500 named no request. Minting is the whole fix; the contract test pins the ordering. §5.3. |
+| D11 *(added 2026-12-08)* | **Numeric and boolean environment knobs are parsed by one shared helper** (`tts_engine_common.settings.parse_int_setting` / `parse_float_setting` / `parse_bool_setting`); the *range* opinion stays with the server that owns the knob. | A mistyped `LUX_TTS_THREADS` died inside `int()` reporting only the value, and four hand-rolled copies of the flag vocabulary — BreezeBlue's, Ming3TTS's and two inline in IndexTTS — read anything they did not recognise as "off", so `MING3_TTS_TEXT_NORMALIZATION=enabled` came up healthy and un-normalized. Grammar is one line nobody argues about; per-engine ranges are not. §5.4. |
 
 ---
 
@@ -553,6 +554,70 @@ shared minter is imported by identity, the mint precedes every request-scoped
 log line and the response, every request-scoped line opens with `[<fid>]` and
 passes `fid` first, the response echoes the minted id, `uuid` appears in no
 server module, and every 500 detail names the id.
+
+### 5.4 Environment knobs: one grammar, ranges stay local (D11)
+
+Every server reads a port, and several read a thread count, a gain or a feature
+flag. Until issue #100 each of those conversions belonged to the server, which
+produced the two failure modes worth keeping in mind when adding an engine:
+
+```python
+# impl/server_luxTTS.py, before:
+THREADS = int(os.getenv("LUX_TTS_THREADS", "4"))
+# $ LUX_TTS_THREADS=abc python impl/server_luxTTS.py
+# ValueError: invalid literal for int() with base 10: 'abc'
+#   ^ names the value; the variable appears only because the traceback happens
+#     to echo the source line -- which is also how the test guarding this passed
+
+# impl/server_ming3TTS.py, before:
+def _parse_bool_env(raw: str) -> bool:
+    return raw.strip().lower() in ("1", "true", "yes", "on")
+# $ MING3_TTS_TEXT_NORMALIZATION=enabled   ->  False.  No error, no warning, and
+#   requests come back un-normalized.  A config parser must not answer "off".
+```
+
+The grammar is now shared, and takes the *variable name* rather than its value
+so the message can name it:
+
+```python
+from tts_engine_common import parse_bool_setting, parse_int_setting
+
+# the documented default stays visible as text, at the call site:
+THREADS = parse_int_setting("LUX_TTS_THREADS", default="4")
+TEXT_NORMALIZATION = parse_bool_setting("MING3_TTS_TEXT_NORMALIZATION", default="1")
+
+# ValueError: LUX_TTS_THREADS must be a whole number, got 'abc'
+# ValueError: MING3_TTS_TEXT_NORMALIZATION must be one of '1', 'true', 'yes',
+#             'on', '0', 'false', 'no', 'off', got 'enabled'
+```
+
+Deliberate boundaries, the same split D8 uses:
+
+* **Grammar here, ranges there.** `parse_int_setting` accepts `-1`; whether
+  `LUX_TTS_THREADS` may be zero is LuxTTS's business and is checked beside the
+  knob it describes (`server_luxTTS.py`), exactly as `server_velvetVoice.py`
+  checks its gain is finite and positive after `parse_float_setting` handed it a
+  float. Device availability stays in the servers for the same reason.
+* **The flag vocabulary is one list, and it is exhaustive.** `1/0`, `true/false`,
+  `yes/no`, `on/off`, case- and whitespace-insensitive. A server may not accept a
+  narrower set any more: `POCKET_TTS_QUANTIZE` used to allow only `0`/`1`, and an
+  operator who typed `yes` got a startup error naming the variable — which is the
+  wrong direction of surprising, so its vocabulary was widened instead.
+* **Empty is not the default.** `FOO=` in an env file is reported rather than
+  read as unset; the two are different mistakes.
+* **Ports are read at import.** Every server now holds `PORT =
+  parse_int_setting("<PREFIX>_PORT", default="7500")` at module level, so
+  `--port` typos name themselves before `import uvicorn`. It also puts the knob
+  where an import-time test can see it: the old parse sat inside
+  `if __name__ == "__main__":`, past an `import uvicorn` that no GPU-free box
+  even has, so nothing in the suite could ever have reached it.
+
+Not a `SCHEMA_VERSION` bump: no request, response or capabilities field moved
+(the committed snapshots are byte-identical), and the only contract an operator
+can observe is that a startup failure now says which variable it means.
+`impl/tests/test_env_config_contract.py` scans every `impl/server_*.py` for the
+old shapes and feeds every knob it finds junk in a subprocess; the vocabulary and
+message arithmetic are in `tts-engine-common/tests/test_settings.py`.
 
 ### 6.2 Port checklist (repeat per engine: OmniVoice, Qwen3-TTS, dots.tts)
 

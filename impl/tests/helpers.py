@@ -94,6 +94,19 @@ def assertRegistryCoversEveryServerScript(registry) -> None:
     )
 
 
+def finalStderrLine(result) -> str:
+    """The exception line of a subprocess traceback, ignoring the rest of stderr.
+
+    A traceback echoes the offending source line, and in these servers that line
+    normally *contains* the env var name -- ``THREADS = int(os.getenv(
+    "LUX_TTS_THREADS", "4"))`` -- so ``assert "LUX_TTS_THREADS" in result.stderr``
+    passes for a module that never named the variable in its own message.  Every
+    "bad config fails fast" assertion therefore compares against the last line,
+    which is the message the operator actually reads (issue #100).
+    """
+    return result.stderr.strip().splitlines()[-1]
+
+
 def load_snapshot(name: str):
     """Load a committed JSON snapshot; fail with a hint if it is missing."""
     path = SNAPSHOTS_DIR / name

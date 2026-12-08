@@ -190,6 +190,12 @@ export POCKET_TTS_QUANTIZE=1
 python impl/server_pocketTTS.py
 ```
 
+`1` is the documented spelling; `on`, `yes` and `true` work too (they are the
+fleet-wide flag vocabulary, see [Environment
+knobs](README.md#environment-knobs)). Anything else — including a typo like
+`ture` and an empty value — is a startup error that names the variable, not a
+silent "off".
+
 ## Concurrency
 
 Synthesis is serialized behind a server-side lock. The engine's

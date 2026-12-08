@@ -141,7 +141,9 @@ from tts_engine_common import (
     new_request_id,
     normalize_language,
     numpy_to_wav_bytes,
+    parse_bool_setting,
     parse_device,
+    parse_int_setting,
     require_cuda_available,
     stage_audio,
     temp_audio_dir,
@@ -156,11 +158,10 @@ DEVICE_ENV = "MING3_TTS_DEVICE"
 DEVICE_SETTING = os.getenv(DEVICE_ENV, "cuda")
 
 
-def _parse_bool_env(raw: str) -> bool:
-    return raw.strip().lower() in ("1", "true", "yes", "on")
-
-
-TEXT_NORMALIZATION = _parse_bool_env(os.getenv("MING3_TTS_TEXT_NORMALIZATION", "1"))
+# The shared flag vocabulary (issue #100).  The one-liner this replaces read
+# anything it did not recognise as "off", so `MING3_TTS_TEXT_NORMALIZATION=enabled`
+# meant requests came back un-normalized with a healthy-looking /health.
+TEXT_NORMALIZATION = parse_bool_setting("MING3_TTS_TEXT_NORMALIZATION", default="1")
 
 # The released 0.5b checkpoint's audio VAE (audio_tokenizer_config.
 # sample_rate in its config.json) synthesizes at 44.1 kHz.  The response
@@ -755,12 +756,16 @@ def _tensor_to_numpy(waveform) -> np.ndarray:
 # Main (for running directly: python server_ming3TTS.py)
 # ---------------------------------------------------------------------------
 
+# Read at import time like every other knob, not inside `__main__`: a bad
+# port names itself (issue #100) instead of dying in bare int() after
+# `import uvicorn` already failed for an unrelated reason.
+PORT = parse_int_setting("MING3_TTS_PORT", default="7500")
+
 if __name__ == "__main__":
     import uvicorn
 
     host = os.getenv("MING3_TTS_HOST", "0.0.0.0")
-    port = int(os.getenv("MING3_TTS_PORT", "7500"))
-    logger.info("Starting Ming-3.0-tts (0.5b) REST API server on %s:%d", host, port)
+    logger.info("Starting Ming-3.0-tts (0.5b) REST API server on %s:%d", host, PORT)
     # Pass the app object directly instead of a module path string,
     # so this works regardless of how the file is invoked.
-    uvicorn.run(app, host=host, port=port, log_level="info")
+    uvicorn.run(app, host=host, port=PORT, log_level="info")

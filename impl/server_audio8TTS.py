@@ -149,6 +149,7 @@ from tts_engine_common import (
     normalize_language,
     numpy_to_wav_bytes,
     parse_device,
+    parse_int_setting,
     require_cuda_available,
     validate_language_code,
 )
@@ -1219,12 +1220,16 @@ def _first_waveform(runtime: Audio8Runtime, result: Any) -> np.ndarray:
 # Main (for running directly: python server_audio8TTS.py)
 # ---------------------------------------------------------------------------
 
+# Read at import time like every other knob, not inside `__main__`: a bad
+# port names itself (issue #100) instead of dying in bare int() after
+# `import uvicorn` already failed for an unrelated reason.
+PORT = parse_int_setting("AUDIO8_TTS_PORT", default="7500")
+
 if __name__ == "__main__":
     import uvicorn
 
     host = os.getenv("AUDIO8_TTS_HOST", "0.0.0.0")
-    port = int(os.getenv("AUDIO8_TTS_PORT", "7500"))
-    logger.info("Starting Audio8 TTS REST API server on {}:{}", host, port)
+    logger.info("Starting Audio8 TTS REST API server on {}:{}", host, PORT)
     # Pass the app object directly instead of a module path string,
     # so this works regardless of how the file is invoked.
-    uvicorn.run(app, host=host, port=port, log_level="info")
+    uvicorn.run(app, host=host, port=PORT, log_level="info")
