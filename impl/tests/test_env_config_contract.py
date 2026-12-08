@@ -125,6 +125,32 @@ def _builtinConversionsOfEnvVars(source: str) -> list[str]:
     return offenders
 
 
+def _moduleLevelPortAssignment(source: str, port_var: str):
+    """The top-level ``PORT = parse_int_setting("<PREFIX>_PORT", ...)`` statement.
+
+    Searching the text for ``"PORT = parse_int_setting("`` instead would be
+    satisfied by a comment saying that, and -- more usefully -- by that very
+    statement sitting inside ``if __name__ == "__main__"``, which is the shape
+    D11 moved the port *out* of (docs/01 §5.4).  So the module body is walked
+    and only an assignment at the top level counts.
+    """
+    for node in ast.parse(source).body:
+        if not isinstance(node, ast.Assign) or not isinstance(node.value, ast.Call):
+            continue
+        names = [t.id for t in node.targets if isinstance(t, ast.Name)]
+        call = node.value
+        parser = call.func.id if isinstance(call.func, ast.Name) else ""
+        first = call.args[0] if call.args else None
+        parsedThisPort = (
+            parser == "parse_int_setting"
+            and isinstance(first, ast.Constant)
+            and first.value == port_var
+        )
+        if "PORT" in names and parsedThisPort:
+            return node
+    return None
+
+
 def _importWith(stem: str, env: dict) -> subprocess.CompletedProcess:
     full = dict(os.environ)
     full.update(env)
@@ -173,15 +199,23 @@ def test_serverDoesNotRepasteTheBooleanVocabulary(stem):
 
 @pytest.mark.parametrize("stem", serverScriptStems())
 def test_serverReadsItsPortThroughTheSharedParser(stem):
-    # THEN exactly one of them is the port, read into a module-level PORT.
-    # Reading it at import is what makes the probe below able to see it: the
-    # old code parsed the port inside `if __name__ == "__main__"`, past
-    # `import uvicorn`, where no import-time test (and no GPU-free box without
-    # uvicorn) could ever reach it.
+    # GIVEN the shared setting parses this server performs,
     source = _source(stem)
     ports = [name for _, name in _parsedSettings(source) if name.endswith("_PORT")]
+
+    # THEN exactly one of them is the port,
     assert len(ports) == 1, f"{stem} parses {ports} port variables; expected exactly one"
-    assert "PORT = parse_int_setting(" in source
+
+    # AND it is assigned to PORT at module level, not merely mentioned: reading
+    # it at import is what makes the runtime probe below able to see it, and an
+    # assignment inside `if __name__ == "__main__"` (past an `import uvicorn` no
+    # GPU-free box even has) would satisfy a text search while parsing nothing on
+    # import at all.
+    assert _moduleLevelPortAssignment(source, ports[0]) is not None, (
+        f"{stem} must assign PORT = parse_int_setting({ports[0]!r}, ...) at module "
+        "level; the same statement inside `if __name__ == \"__main__\"` never runs "
+        "on import (docs/01 D11, §5.4)"
+    )
 
 
 def test_everyServerDeclaresAtLeastOneSharedSetting():
@@ -213,6 +247,31 @@ def test_theSourceScansDetectTheShapesThisContractForbids():
     assert len(offenders) == 2, offenders
     assert _parsedSettings(before_the_fleet_shared_this) == []
     assert "'1', 'true', 'yes', 'on'" in before_the_fleet_shared_this
+
+
+def test_thePortScanAcceptsOnlyTheModuleLevelAssignment():
+    # GIVEN the three ways a server could contain the right-looking port parse:
+    # correctly at module level, merely commented out, and correctly written but
+    # nested inside `__main__` (the shape D11 removed),
+    at_module_level = (
+        "PORT = parse_int_setting('SOME_TTS_PORT', default='7500')\n"
+    )
+    commented_out = (
+        "# PORT = parse_int_setting('SOME_TTS_PORT', default='7500')\n"
+    )
+    inside_main = (
+        'if __name__ == "__main__":\n'
+        "    PORT = parse_int_setting('SOME_TTS_PORT', default='7500')\n"
+    )
+
+    # WHEN this file's port scan runs on each,
+    # THEN only the module-level assignment counts -- every one of these three
+    # contains the literal text "PORT = parse_int_setting(", so a text search
+    # would pass all three, including the one where the port is never parsed on
+    # import.
+    assert _moduleLevelPortAssignment(at_module_level, "SOME_TTS_PORT") is not None
+    assert _moduleLevelPortAssignment(commented_out, "SOME_TTS_PORT") is None
+    assert _moduleLevelPortAssignment(inside_main, "SOME_TTS_PORT") is None
 
 
 # ---------------------------------------------------------------------------
