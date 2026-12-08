@@ -249,6 +249,23 @@ notes that higher can be more creative.
 server's working directory, so start the server from wherever you want the
 ~500 MB bundle to land.
 
+### Bad configuration
+
+Every variable above is checked when the module is imported — before any
+weights are downloaded — and the last line of the startup traceback names the
+offending variable, so a typo costs one line to find:
+
+```
+$ VELVET_VOICE_FLOW_GAIN=high python impl/server_velvetVoice.py
+ValueError: VELVET_VOICE_FLOW_GAIN must be a number, got 'high'
+
+$ VELVET_VOICE_BUNDLE=nano python impl/server_velvetVoice.py
+ValueError: VELVET_VOICE_BUNDLE must be one of ('small', 'mini'), got 'nano'
+```
+
+The server never starts half-configured, and it never quietly falls back to a
+default it did not ask for.
+
 ## Concurrency
 
 Synthesis is serialized behind a server-side lock. `use_voice()` replaces the

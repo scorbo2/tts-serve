@@ -180,9 +180,32 @@ DEVICE_SPEC = parse_device(
 # /health and /capabilities report.  Never the raw environment value.
 DEVICE = DEVICE_SPEC.requested
 
+
+def _float_setting(env_var: str, default: str) -> float:
+    """Read one numeric env var, or raise a message that names it.
+
+    Bare ``float(...)`` raises "could not convert string to float: 'abc'":
+    true, but it names the value and not the variable -- the variable only
+    reaches the operator because the traceback happens to echo the source line,
+    which is not something to rely on.  Every other config rejection here
+    (_validate_config, ``parse_device``) names its env var in the message
+    itself, so this keeps "one line tells you which knob you mistyped" true.
+
+    Module-private on purpose: this is the server's only numeric knob.  When a
+    second one shows up (LuxTTS's ``LUX_TTS_THREADS`` is the candidate), the
+    helper moves to ``tts_engine_common`` beside ``parse_device`` rather than
+    being copied.
+    """
+    raw = os.getenv(env_var, default)
+    try:
+        return float(raw.strip())
+    except ValueError:
+        raise ValueError(f"{env_var} must be a number, got {raw!r}") from None
+
+
 BUNDLE = os.getenv("VELVET_VOICE_BUNDLE", "small")
 CODEC = os.getenv("VELVET_VOICE_CODEC", "48k")
-FLOW_GAIN = float(os.getenv("VELVET_VOICE_FLOW_GAIN", "1.1"))
+FLOW_GAIN = _float_setting("VELVET_VOICE_FLOW_GAIN", "1.1")
 CACHE_DIR = os.getenv("VELVET_VOICE_CACHE_DIR", "velvet_models")
 LOAD_MODE = os.getenv("VELVET_VOICE_LOAD_MODE", "all").strip().lower()
 

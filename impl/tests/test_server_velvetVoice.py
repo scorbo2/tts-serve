@@ -571,7 +571,12 @@ def test_24k_codec_halves_the_sample_rate():
 def test_bad_config_fails_fast_at_import(env_var, bad_value):
     result = _import_with_env(**{env_var: bad_value})
     assert result.returncode != 0
-    assert env_var in result.stderr
+    # Assert on the exception line, not all of stderr: the traceback echoes the
+    # offending source line, which already contains the env var name.  Checking
+    # whole-stderr would let a bare ``float('abc')`` pass this test for the
+    # wrong reason -- the message itself has to name the knob.
+    final_line = result.stderr.strip().splitlines()[-1]
+    assert env_var in final_line, final_line
 
 
 def test_device_index_is_passed_through_to_the_engine():
