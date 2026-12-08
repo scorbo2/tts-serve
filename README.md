@@ -249,3 +249,7 @@ supplementing it with a newer/supplemental one. This avoids code/spec drift over
   - Add workaround note for known Ming3-TTS issue on Blackwell cards (#93)
 - **2026-12-07** [v1.6]
   - Added support for VelvetVoice (#97)
+  - Cleanup: numeric and boolean env knobs go through one shared parser now, so
+    a mistyped `<PREFIX>_PORT`, `LUX_TTS_THREADS` or `POCKET_TTS_QUANTIZE` names
+    its variable and refuses to start the server. Flag knobs no longer read an
+    unrecognised value (`=ture`) as "off" (#100)

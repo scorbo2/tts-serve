@@ -9,6 +9,7 @@ test checks the real committed envs/*/pyproject.toml files.
 """
 
 import argparse
+import ast
 import os
 import types
 from pathlib import Path
@@ -563,6 +564,40 @@ def test_main_withInvalidHost_exits2(repo, calls, capsys, value):
 # ---------------------------------------------------------------------------
 
 
+def _envVarsRead(source: str) -> set[str]:
+    """Every environment variable name a server script reads.
+
+    Read from the AST rather than by looking for ``os.getenv("NAME"`` in the
+    text: issue #100 moved the numeric knobs behind ``tts_engine_common``'
+    shared parsers, which take the variable *name* and do the lookup
+    themselves, so the old substring no longer existed in scripts that read the
+    variable as happily as before.  A test that greps for a call spelling tests
+    the spelling; this one cares whether the name is reachable at all.
+    """
+    names = set()
+    for node in ast.walk(ast.parse(source)):
+        if not isinstance(node, ast.Call):
+            continue
+        callee = node.func
+        spelling = (
+            callee.attr
+            if isinstance(callee, ast.Attribute)
+            else callee.id
+            if isinstance(callee, ast.Name)
+            else ""
+        )
+        looksLikeARead = (
+            spelling in ("getenv", "get")
+            or spelling.startswith("parse_")
+            and spelling.endswith("_setting")
+        )
+        if looksLikeARead and node.args and isinstance(node.args[0], ast.Constant):
+            value = node.args[0].value
+            if isinstance(value, str) and value.isupper():
+                names.add(value)
+    return names
+
+
 def test_committedEnvs_eachNameAnExistingServerScriptAndItsEnvPrefix():
     # GIVEN the envs/ directories committed to this repo
     names = serve.discover_envs(REAL_REPO)
@@ -577,8 +612,7 @@ def test_committedEnvs_eachNameAnExistingServerScriptAndItsEnvPrefix():
         # script actually reads, so --host / --port can't silently set a
         # variable the server ignores
         assert env.env_prefix, f"envs/{name} has no env-prefix"
-        source = env.server.read_text(encoding="utf-8")
+        read = _envVarsRead(env.server.read_text(encoding="utf-8"))
         for suffix in ("HOST", "PORT"):
-            assert f'os.getenv("{env.env_prefix}_{suffix}"' in source, (
-                f"{env.server.name} doesn't read {env.env_prefix}_{suffix}"
-            )
+            variable = f"{env.env_prefix}_{suffix}"
+            assert variable in read, f"{env.server.name} doesn't read {variable}"

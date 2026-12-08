@@ -25,7 +25,7 @@ from fastapi.testclient import TestClient
 
 import _bootstrap
 import server_velvetVoice as srv
-from helpers import b64, load_snapshot, make_wav_bytes
+from helpers import b64, finalStderrLine, load_snapshot, make_wav_bytes
 
 
 @pytest.fixture(scope="module")
@@ -571,12 +571,11 @@ def test_24k_codec_halves_the_sample_rate():
 def test_bad_config_fails_fast_at_import(env_var, bad_value):
     result = _import_with_env(**{env_var: bad_value})
     assert result.returncode != 0
-    # Assert on the exception line, not all of stderr: the traceback echoes the
-    # offending source line, which already contains the env var name.  Checking
-    # whole-stderr would let a bare ``float('abc')`` pass this test for the
-    # wrong reason -- the message itself has to name the knob.
-    final_line = result.stderr.strip().splitlines()[-1]
-    assert env_var in final_line, final_line
+    # The exception line, not all of stderr: the traceback echoes the offending
+    # source line, which already contains the env var name, so whole-stderr lets
+    # a bare ``float('abc')`` pass this test for the wrong reason.
+    message = finalStderrLine(result)
+    assert env_var in message, message
 
 
 def test_device_index_is_passed_through_to_the_engine():
@@ -591,7 +590,7 @@ def test_unsupported_device_family_fails_fast():
     # The engine rejects anything that is not cpu or cuda -- MPS included.
     result = _import_with_env(VELVET_VOICE_DEVICE="mps")
     assert result.returncode != 0
-    assert "VELVET_VOICE_DEVICE" in result.stderr
+    assert "VELVET_VOICE_DEVICE" in finalStderrLine(result)
 
 # ---------------------------------------------------------------------------
 # /capabilities: the described-voice controls and the normalizer
@@ -1022,4 +1021,4 @@ def test_a_default_instance_does_not_apologise():
 def test_bad_load_mode_fails_fast_at_import(env_var, bad_value):
     result = _import_with_env(**{env_var: bad_value})
     assert result.returncode != 0
-    assert env_var in result.stderr
+    assert env_var in finalStderrLine(result)

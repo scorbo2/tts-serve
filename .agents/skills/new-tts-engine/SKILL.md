@@ -51,6 +51,10 @@ Follow the section layout of `server_chatterbox.py` exactly:
 2. **Config** — `os.getenv` at **import time** (module level). Fail-fast `_validate_config()`
    for enumerated values (model name, cache dirs). The **device** value is *not* parsed
    by hand: it goes through the shared `parse_device()` — see "Device contract" below.
+   Neither is a **number or a flag**: `parse_int_setting` / `parse_float_setting` /
+   `parse_bool_setting` (D11) read `<PREFIX>_PORT`, thread counts, gains and on/off knobs
+   and name the variable in the message; `int(os.getenv(...))` and a re-pasted
+   `in ("1", "true", "yes", "on")` both fail `test_env_config_contract.py`.
 3. **Constants** — `SEED_MIN`/`SEED_MAX` (all current servers use 1–1000),
    `MIN_PROMPT_DURATION_S`, and `MAX_AUDIO_B64_LEN = MAX_AUDIO_B64_CHARS` — the last is
    imported from `tts_engine_common` and aliased, never re-typed as a literal (Phase 5 item 9).
@@ -105,9 +109,12 @@ Follow the section layout of `server_chatterbox.py` exactly:
      (content-hash name, file *kept* — for engines that cache conditioning by path; deleting
      a shared name races with concurrent requests) or `write_temp_audio()`/`cleanup_temp()`
      (UUID name, per-request cleanup — for one-shot engines). No local WAV encoder: D9.
-14. **`__main__`** — `uvicorn.run(app, host=<NAME>_HOST (default 0.0.0.0), port=<NAME>_PORT (default 7500))`.
-    Read them as literal `os.getenv("<NAME>_HOST", "0.0.0.0")` / `os.getenv("<NAME>_PORT", "7500")`:
-    `tools/serve.py --host/--port` sets exactly these, and a test greps the script for both names.
+14. **`__main__`** — `uvicorn.run(app, host=..., port=PORT)`. `HOST` stays a literal
+    `os.getenv("<NAME>_HOST", "0.0.0.0")` inside `__main__`, but `PORT` is a module-level
+    `PORT = parse_int_setting("<NAME>_PORT", default="7500")` (D11): `tools/serve.py
+    --host/--port` sets exactly these two, a test reads the script's AST for both names,
+    and reading the port at import is what makes a typo name itself instead of arriving
+    as a builtin's `int()` error after `import uvicorn`.
 
 Env var prefix convention: engine name in caps with underscores (`QWEN3TTS_DEVICE`,
 `DOTS_TTS_MODEL`), plus `*_HOST` / `*_PORT`. The prefix doesn't follow the engine slug or the
@@ -266,14 +273,18 @@ Copy `test_server_chatterbox.py`'s structure:
    handler's first log line, label every request-scoped log line with `[<fid>]`, echo that id
    in the response, and name it in every 500 detail — so minting the `fid` at the end (the
    old fifteen-server shape) fails here.
-9. `impl/tests/test_payload_cap_contract.py` — nothing to register (it globs), but it reads
-   your source and it is picky. `MAX_AUDIO_B64_LEN` must be assigned the imported
+9. `impl/tests/test_payload_cap_contract.py` and `impl/tests/test_env_config_contract.py`
+   — nothing to register (both glob every `impl/server_*.py`), but they read your source
+   and they are picky. For the payload cap: `MAX_AUDIO_B64_LEN` must be assigned the imported
    `tts_engine_common.MAX_AUDIO_B64_CHARS` (a private `10_000_000` fails), every
    `*audio_base64` field must carry `max_length=MAX_AUDIO_B64_LEN`, and the comment above
    the alias must open with "Sanity valve for the request payload" and state the duration
    **at a named rate**: `~156 s of 24 kHz 16-bit mono (48 kB/s)`. **Divide, don't type** —
    `pcm_seconds_for_b64_chars(MAX_AUDIO_B64_CHARS, SAMPLE_RATE)`; the fifteen people who
    typed it instead got ten of them wrong, including "~5 min" for 156 s (issue #84).
+   For the env knobs: it feeds every knob it finds junk in a subprocess, so a number or a
+   flag converted by anything other than `parse_int_setting` / `parse_float_setting` /
+   `parse_bool_setting` (D11) — or a `PORT` that is not module-level — fails there.
 10. Regenerate and review: `python impl/tests/update_snapshots.py`, then
    `git diff impl/tests/snapshots/`. Never hand-edit a snapshot — capabilities are derived
    from the Pydantic model (D4).

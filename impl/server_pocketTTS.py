@@ -108,6 +108,8 @@ from tts_engine_common import (
     new_request_id,
     normalize_language,
     numpy_to_wav_bytes,
+    parse_bool_setting,
+    parse_int_setting,
     temp_audio_dir,
     validate_language_code,
     write_temp_audio,
@@ -132,7 +134,10 @@ LANGUAGE_NAME_TO_CODE = {
 
 MODEL_NAME = os.getenv("POCKET_TTS_MODEL", ENGINE_DEFAULT_MODEL)
 CONFIG = (os.getenv("POCKET_TTS_CONFIG") or "").strip() or None
-QUANTIZE = os.getenv("POCKET_TTS_QUANTIZE", "0") == "1"
+# The shared flag vocabulary (issue #100), wider than the "0"/"1" this used to
+# accept: yes/on/true now mean on, and junk is a startup error instead of a
+# silent "off" -- so _validate_config() no longer has a QUANTIZE case.
+QUANTIZE = parse_bool_setting("POCKET_TTS_QUANTIZE", default="0")
 # Pocket TTS is CPU-only here (GPU is not officially supported by the engine;
 # see "Running on GPU" in https://github.com/kyutai-labs/pocket-tts).  With no
 # device to choose there is nothing to validate: DEVICE_ENV = None is the
@@ -159,10 +164,6 @@ def _validate_config() -> None:
                 f"POCKET_TTS_MODEL must start with one of {sorted(LANGUAGE_NAME_TO_CODE)}, "
                 f"got {MODEL_NAME!r}"
             )
-    if os.getenv("POCKET_TTS_QUANTIZE", "0") not in ("0", "1"):
-        raise ValueError(
-            f"POCKET_TTS_QUANTIZE must be 0 or 1, got {os.getenv('POCKET_TTS_QUANTIZE')!r}"
-        )
 
 
 _validate_config()
@@ -716,12 +717,16 @@ def _check_reference_audio(raw_bytes: bytes) -> None:
 # Main (for running directly: python server_pocketTTS.py)
 # ---------------------------------------------------------------------------
 
+# Read at import time like every other knob, not inside `__main__`: a bad
+# port names itself (issue #100) instead of dying in bare int() after
+# `import uvicorn` already failed for an unrelated reason.
+PORT = parse_int_setting("POCKET_TTS_PORT", default="7500")
+
 if __name__ == "__main__":
     import uvicorn
 
     host = os.getenv("POCKET_TTS_HOST", "0.0.0.0")
-    port = int(os.getenv("POCKET_TTS_PORT", "7500"))
-    logger.info("Starting Pocket TTS REST API server on {}:{}", host, port)
+    logger.info("Starting Pocket TTS REST API server on {}:{}", host, PORT)
     # Pass the app object directly instead of a module path string,
     # so this works regardless of how the file is invoked.
-    uvicorn.run(app, host=host, port=port, log_level="info")
+    uvicorn.run(app, host=host, port=PORT, log_level="info")

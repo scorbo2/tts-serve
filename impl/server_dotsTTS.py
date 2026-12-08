@@ -68,6 +68,7 @@ from tts_engine_common import (
     new_request_id,
     normalize_language,
     numpy_to_wav_bytes,
+    parse_int_setting,
     temp_audio_dir,
     validate_language_code,
     write_temp_audio,
@@ -524,12 +525,16 @@ def _tensor_to_wav_bytes(audio_tensor: torch.Tensor, sample_rate: int) -> bytes:
 # Main (for running directly: python server_dotsTTS.py)
 # ---------------------------------------------------------------------------
 
+# Read at import time like every other knob, not inside `__main__`: a bad
+# port names itself (issue #100) instead of dying in bare int() after
+# `import uvicorn` already failed for an unrelated reason.
+PORT = parse_int_setting("DOTS_TTS_PORT", default="7500")
+
 if __name__ == "__main__":
     import uvicorn
 
     host = os.getenv("DOTS_TTS_HOST", "0.0.0.0")
-    port = int(os.getenv("DOTS_TTS_PORT", "7500"))
-    logger.info("Starting dots.tts REST API server on %s:%d", host, port)
+    logger.info("Starting dots.tts REST API server on %s:%d", host, PORT)
     # Pass the app object directly instead of a module path string,
     # so this works regardless of how the file is invoked.
-    uvicorn.run(app, host=host, port=port, log_level="info")
+    uvicorn.run(app, host=host, port=PORT, log_level="info")

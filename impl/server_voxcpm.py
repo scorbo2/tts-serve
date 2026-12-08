@@ -113,6 +113,7 @@ from tts_engine_common import (
     normalize_language,
     numpy_to_wav_bytes,
     parse_device,
+    parse_int_setting,
     require_cuda_available,
     temp_audio_dir,
     validate_language_code,
@@ -715,12 +716,16 @@ def _check_reference_audio(raw_bytes: bytes) -> None:
 # Main (for running directly: python server_voxcpm.py)
 # ---------------------------------------------------------------------------
 
+# Read at import time like every other knob, not inside `__main__`: a bad
+# port names itself (issue #100) instead of dying in bare int() after
+# `import uvicorn` already failed for an unrelated reason.
+PORT = parse_int_setting("VOXCPM_PORT", default="7500")
+
 if __name__ == "__main__":
     import uvicorn
 
     host = os.getenv("VOXCPM_HOST", "0.0.0.0")
-    port = int(os.getenv("VOXCPM_PORT", "7500"))
-    logger.info("Starting VoxCPM REST API server on %s:%d", host, port)
+    logger.info("Starting VoxCPM REST API server on %s:%d", host, PORT)
     # Pass the app object directly instead of a module path string,
     # so this works regardless of how the file is invoked.
-    uvicorn.run(app, host=host, port=port, log_level="info")
+    uvicorn.run(app, host=host, port=PORT, log_level="info")

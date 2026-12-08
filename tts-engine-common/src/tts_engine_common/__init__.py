@@ -52,6 +52,14 @@ from .models import (
     ReferenceAudioSpec,
 )
 from .route import add_capabilities_route, capabilities_endpoint
+from .settings import (
+    BOOL_SPELLINGS,
+    FALSE_SPELLINGS,
+    TRUE_SPELLINGS,
+    parse_bool_setting,
+    parse_float_setting,
+    parse_int_setting,
+)
 from .staging import (
     cleanup_temp,
     stage_audio,
@@ -62,14 +70,17 @@ from .staging import (
 __version__ = "0.1.0"
 
 __all__ = [
+    "BOOL_SPELLINGS",
     "CORE_FIELDS",
     "DEFAULT_DEVICE_FAMILIES",
     "DEFAULT_LANGUAGE",
+    "FALSE_SPELLINGS",
     "FULL_SCALE",
     "INPUT_PREVIEW_LIMIT",
     "MAX_AUDIO_B64_CHARS",
     "RELEASE_VERSION",
     "SCHEMA_VERSION",
+    "TRUE_SPELLINGS",
     "Capabilities",
     "CoreHealthResponse",
     "CoreSynthesisResponse",
@@ -93,7 +104,10 @@ __all__ = [
     "new_request_id",
     "normalize_language",
     "numpy_to_wav_bytes",
+    "parse_bool_setting",
     "parse_device",
+    "parse_float_setting",
+    "parse_int_setting",
     "pcm_seconds_for_b64_chars",
     "redact_validation_error",
     "redact_validation_errors",
