@@ -37,6 +37,43 @@ More information:
 The full parameter list for each server is at its `GET /capabilities` —
 don't trust this README over that endpoint, the schema is the source of truth.
 
+## Environment knobs
+
+Every server reads its configuration from the environment **at import time**, so
+a bad value is a startup error, never a setting that quietly didn't happen. The
+numeric and boolean parsers are shared (`tts_engine_common.settings`), so all
+sixteen servers accept the same spellings and fail the same way:
+
+| Knob | Accepted | Example |
+| --- | --- | --- |
+| `<PREFIX>_PORT` (every server) | a whole number | `export VELVET_VOICE_PORT=8500` |
+| `INDEXTTS_USE_BF16`, `INDEXTTS_USE_QWEN_EMO`, `BREEZEBLUE_FAST_ALL`, `MING3_TTS_TEXT_NORMALIZATION`, `POCKET_TTS_QUANTIZE` | `1`/`0`, `true`/`false`, `yes`/`no`, `on`/`off` — case and padding don't matter | `export POCKET_TTS_QUANTIZE=on` |
+| `LUX_TTS_THREADS` | a whole number (and ≥ 1, which is LuxTTS's own rule) | `export LUX_TTS_THREADS=8` |
+| `VELVET_VOICE_FLOW_GAIN` | a number (finite and positive, which is VelvetVoice's own rule) | `export VELVET_VOICE_FLOW_GAIN=0.9` |
+
+```
+$ LUX_TTS_THREADS=abc python impl/server_luxTTS.py
+ValueError: LUX_TTS_THREADS must be a whole number, got 'abc'
+
+$ BREEZEBLUE_FAST_ALL=ture python impl/server_breezeBlue.py
+ValueError: BREEZEBLUE_FAST_ALL must be one of '1', 'true', 'yes', 'on', '0', 'false', 'no', 'off', got 'ture'
+
+$ CHATTERBOX_PORT=85e1 python impl/server_chatterbox.py
+ValueError: CHATTERBOX_PORT must be a whole number, got '85e1'
+```
+
+Two gotchas worth knowing before you write an env file:
+
+- **An unrecognised flag is an error, not "off"** ([#100](https://github.com/scorbo2/tts-serve/issues/100)).
+  Four servers used to read anything they didn't recognise as off, so
+  `MING3_TTS_TEXT_NORMALIZATION=enabled` produced a healthy-looking server that
+  didn't normalize text. An *empty* value (`FOO=`) is rejected for the same
+  reason: an env file that lost its value should be reported, not guessed.
+- **Range rules stay with the engine that owns them.** `THREADS >= 1` lives in
+  `server_luxTTS.py` and `FLOW_GAIN > 0` in `server_velvetVoice.py`, beside the
+  knobs they describe — the same split the device contract uses, where the
+  grammar is shared and device availability is probed by each server.
+
 ## Language handling
 
 Per [docs/02-language-handling.md](../docs/02-language-handling.md), the

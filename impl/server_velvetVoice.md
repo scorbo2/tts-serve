@@ -251,9 +251,10 @@ server's working directory, so start the server from wherever you want the
 
 ### Bad configuration
 
-Every variable above is checked when the module is imported — before any
-weights are downloaded — and the last line of the startup traceback names the
-offending variable, so a typo costs one line to find:
+Every numeric and enum variable above is checked when the module is imported —
+before any weights are downloaded — and the last line of the startup traceback
+names the offending variable, so a typo costs one line to find (the port knob
+included: it is parsed at import, not inside `__main__`):
 
 ```
 $ VELVET_VOICE_FLOW_GAIN=high python impl/server_velvetVoice.py

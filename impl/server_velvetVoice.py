@@ -152,6 +152,8 @@ from tts_engine_common import (
     normalize_language,
     numpy_to_wav_bytes,
     parse_device,
+    parse_float_setting,
+    parse_int_setting,
     require_cuda_available,
     temp_audio_dir,
     validate_language_code,
@@ -181,31 +183,11 @@ DEVICE_SPEC = parse_device(
 DEVICE = DEVICE_SPEC.requested
 
 
-def _float_setting(env_var: str, default: str) -> float:
-    """Read one numeric env var, or raise a message that names it.
-
-    Bare ``float(...)`` raises "could not convert string to float: 'abc'":
-    true, but it names the value and not the variable -- the variable only
-    reaches the operator because the traceback happens to echo the source line,
-    which is not something to rely on.  Every other config rejection here
-    (_validate_config, ``parse_device``) names its env var in the message
-    itself, so this keeps "one line tells you which knob you mistyped" true.
-
-    Module-private on purpose: this is the server's only numeric knob.  When a
-    second one shows up (LuxTTS's ``LUX_TTS_THREADS`` is the candidate), the
-    helper moves to ``tts_engine_common`` beside ``parse_device`` rather than
-    being copied.
-    """
-    raw = os.getenv(env_var, default)
-    try:
-        return float(raw.strip())
-    except ValueError:
-        raise ValueError(f"{env_var} must be a number, got {raw!r}") from None
-
-
 BUNDLE = os.getenv("VELVET_VOICE_BUNDLE", "small")
 CODEC = os.getenv("VELVET_VOICE_CODEC", "48k")
-FLOW_GAIN = _float_setting("VELVET_VOICE_FLOW_GAIN", "1.1")
+# The shared grammar; "finite and positive" is this server's own opinion and is
+# checked in _validate_config() below (issue #100).
+FLOW_GAIN = parse_float_setting("VELVET_VOICE_FLOW_GAIN", default="1.1")
 CACHE_DIR = os.getenv("VELVET_VOICE_CACHE_DIR", "velvet_models")
 LOAD_MODE = os.getenv("VELVET_VOICE_LOAD_MODE", "all").strip().lower()
 
@@ -1116,12 +1098,16 @@ def _check_reference_audio(raw_bytes: bytes) -> None:
 # Main (for running directly: python server_velvetVoice.py)
 # ---------------------------------------------------------------------------
 
+# Read at import time like every other knob, not inside `__main__`: a bad
+# port names itself (issue #100) instead of dying in bare int() after
+# `import uvicorn` already failed for an unrelated reason.
+PORT = parse_int_setting("VELVET_VOICE_PORT", default="7500")
+
 if __name__ == "__main__":
     import uvicorn
 
     host = os.getenv("VELVET_VOICE_HOST", "0.0.0.0")
-    port = int(os.getenv("VELVET_VOICE_PORT", "7500"))
-    logger.info("Starting VelvetVoice REST API server on {}:{}", host, port)
+    logger.info("Starting VelvetVoice REST API server on {}:{}", host, PORT)
     # Pass the app object directly instead of a module path string,
     # so this works regardless of how the file is invoked.
-    uvicorn.run(app, host=host, port=port, log_level="info")
+    uvicorn.run(app, host=host, port=PORT, log_level="info")

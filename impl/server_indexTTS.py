@@ -106,7 +106,9 @@ from tts_engine_common import (
     new_request_id,
     normalize_language,
     numpy_to_wav_bytes,
+    parse_bool_setting,
     parse_device,
+    parse_int_setting,
     require_cuda_available,
     stage_audio,
     temp_audio_dir,
@@ -121,8 +123,11 @@ MODEL_REPO_ID = "IndexTeam/IndexTTS-2.5"
 MODEL_DIR = os.getenv("INDEXTTS_MODEL_DIR", "checkpoints").strip() or "checkpoints"
 DEVICE_ENV = "INDEXTTS_DEVICE"
 DEVICE_SETTING = os.getenv(DEVICE_ENV, "").strip()
-USE_BF16 = os.getenv("INDEXTTS_USE_BF16", "").strip().lower() in ("1", "true", "yes", "on")
-USE_QWEN_EMO = os.getenv("INDEXTTS_USE_QWEN_EMO", "").strip().lower() in ("1", "true", "yes", "on")
+# Shared flag vocabulary (issue #100): the inline membership tests these replace
+# read anything they did not recognise -- INDEXTTS_USE_BF16=flase -- as "off",
+# so a typo quietly changed which weights got loaded instead of complaining.
+USE_BF16 = parse_bool_setting("INDEXTTS_USE_BF16", default="0")
+USE_QWEN_EMO = parse_bool_setting("INDEXTTS_USE_QWEN_EMO", default="0")
 
 # The engine's 22 kHz BigVGAN vocoder; infer() returns the authoritative
 # rate in its result tuple, which is what the response echoes.
@@ -845,12 +850,16 @@ def _to_float_mono(wav: object) -> np.ndarray:
 # Main (for running directly: python server_indexTTS.py)
 # ---------------------------------------------------------------------------
 
+# Read at import time like every other knob, not inside `__main__`: a bad
+# port names itself (issue #100) instead of dying in bare int() after
+# `import uvicorn` already failed for an unrelated reason.
+PORT = parse_int_setting("INDEXTTS_PORT", default="7500")
+
 if __name__ == "__main__":
     import uvicorn
 
     host = os.getenv("INDEXTTS_HOST", "0.0.0.0")
-    port = int(os.getenv("INDEXTTS_PORT", "7500"))
-    logger.info("Starting IndexTTS-2.5 REST API server on %s:%d", host, port)
+    logger.info("Starting IndexTTS-2.5 REST API server on %s:%d", host, PORT)
     # Pass the app object directly instead of a module path string,
     # so this works regardless of how the file is invoked.
-    uvicorn.run(app, host=host, port=port, log_level="info")
+    uvicorn.run(app, host=host, port=PORT, log_level="info")

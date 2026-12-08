@@ -76,3 +76,27 @@ def setup() -> None:
     os.environ.pop("VELVET_VOICE_CODEC", None)     # default: 48k
     os.environ.pop("VELVET_VOICE_FLOW_GAIN", None) # default: 1.1
     os.environ.pop("VELVET_VOICE_CACHE_DIR", None) # default: velvet_models
+
+    # Every server parses its <PREFIX>_PORT at import time now (issue #100), so a
+    # junk port left over in somebody's shell would abort the suite at import
+    # instead of being ignored.  Ports are never part of /capabilities, so the
+    # value does not matter here -- only that it is the server's own default.
+    for port_var in (
+        "AUDIO8_TTS_PORT",
+        "BREEZEBLUE_PORT",
+        "CHATTERBOX_PORT",
+        "DOTS_TTS_PORT",
+        "FASTER_QWEN3TTS_PORT",
+        "INDEXTTS_PORT",
+        "KITTENTTS_PORT",
+        "LUX_TTS_PORT",
+        "MING3_TTS_MOE_PORT",
+        "MING3_TTS_PORT",
+        "OMNIVOICE_PORT",
+        "POCKET_TTS_PORT",
+        "QWEN3TTS_MLX_PORT",
+        "QWEN3TTS_PORT",
+        "VELVET_VOICE_PORT",
+        "VOXCPM_PORT",
+    ):
+        os.environ.pop(port_var, None)
