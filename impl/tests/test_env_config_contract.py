@@ -40,6 +40,7 @@ import ast
 import os
 import subprocess
 import sys
+from functools import lru_cache
 
 import pytest
 from _bootstrap import COMMON_SRC, IMPL_DIR, STUBS_DIR
@@ -53,27 +54,63 @@ _JUNK = "not-a-setting"
 _ENV_READ_SPELLINGS = ("getenv", "get")
 
 
+@lru_cache(maxsize=None)
 def _source(stem: str) -> str:
+    """One server script's text, read from disk at most once per run.
+
+    Cached because half a dozen parametrized tests ask every script for the same
+    text; nothing in this file writes to ``impl/``, so a cached read cannot go
+    stale under it.
+    """
     return (IMPL_DIR / f"{stem}.py").read_text(encoding="utf-8")
 
 
-def _parsedSettings(source: str) -> list[tuple[str, str]]:
-    """``(parser, env var)`` for every shared setting parse in a server source.
+@lru_cache(maxsize=None)
+def _tree(source: str) -> ast.Module:
+    """One parse per source text, shared by every scan in this file.
 
-    Only string-literal variable names are collected; a server that built its
-    variable name at runtime would be doing something no server here does, and
-    would show up as a missing knob in the tests below rather than being
-    silently skipped.
+    Without it the scans below each call ``ast.parse`` on their own, which is
+    hundreds of parses of sixteen unchanged files per run.  Sharing one tree also
+    keeps the scans comparable: a node found here can be identified by identity
+    across them, which is how the port check knows the call it matched is the one
+    the knob list matched.
+    """
+    return ast.parse(source)
+
+
+def _settingCalls(source: str) -> list[tuple[str, ast.Call]]:
+    """Every ``parse_*_setting(...)`` call in a server source, with its parser name.
+
+    The one place this file decides what a shared setting parse looks like; the
+    knob list and the module-level port check both read this, so they cannot
+    disagree about what counts as a knob.
     """
     found = []
-    for node in ast.walk(ast.parse(source)):
+    for node in ast.walk(_tree(source)):
         if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Name):
             continue
         parser = node.func.id
-        if not (parser.startswith("parse_") and parser.endswith("_setting")):
-            continue
-        first = node.args[0] if node.args else None
-        name = first.value if isinstance(first, ast.Constant) else None
+        if parser.startswith("parse_") and parser.endswith("_setting"):
+            found.append((parser, node))
+    return found
+
+
+def _firstArgumentLiteral(call: ast.Call):
+    """The call's first argument if it is a literal, else ``None``.
+
+    A server that built a variable name at runtime would be doing something no
+    server here does, and would show up as a missing knob in the tests below
+    rather than being silently skipped.
+    """
+    first = call.args[0] if call.args else None
+    return first.value if isinstance(first, ast.Constant) else None
+
+
+def _parsedSettings(source: str) -> list[tuple[str, str]]:
+    """``(parser, env var)`` for every shared setting parse in a server source."""
+    found = []
+    for parser, call in _settingCalls(source):
+        name = _firstArgumentLiteral(call)
         if isinstance(name, str):
             found.append((parser, name))
     return found
@@ -114,7 +151,7 @@ def _builtinConversionsOfEnvVars(source: str) -> list[str]:
     the message belongs to a builtin too and never names the variable.
     """
     offenders = []
-    for node in ast.walk(ast.parse(source)):
+    for node in ast.walk(_tree(source)):
         if (
             isinstance(node, ast.Call)
             and isinstance(node.func, ast.Name)
@@ -125,28 +162,25 @@ def _builtinConversionsOfEnvVars(source: str) -> list[str]:
     return offenders
 
 
-def _moduleLevelPortAssignment(source: str, port_var: str):
+def _moduleLevelPortAssignment(source: str, port_var: str) -> ast.Assign | None:
     """The top-level ``PORT = parse_int_setting("<PREFIX>_PORT", ...)`` statement.
 
     Searching the text for ``"PORT = parse_int_setting("`` instead would be
     satisfied by a comment saying that, and -- more usefully -- by that very
     statement sitting inside ``if __name__ == "__main__"``, which is the shape
-    D11 moved the port *out* of (docs/01 §5.4).  So the module body is walked
-    and only an assignment at the top level counts.
+    D11 moved the port *out* of (docs/01 §5.4).  So only an assignment in the
+    module body counts, and the call it assigns is matched against the same
+    setting parses the knob list is built from.
     """
-    for node in ast.parse(source).body:
-        if not isinstance(node, ast.Assign) or not isinstance(node.value, ast.Call):
+    parsesThisPort = {
+        id(call)
+        for parser, call in _settingCalls(source)
+        if parser == "parse_int_setting" and _firstArgumentLiteral(call) == port_var
+    }
+    for node in _tree(source).body:
+        if not isinstance(node, ast.Assign) or id(node.value) not in parsesThisPort:
             continue
-        names = [t.id for t in node.targets if isinstance(t, ast.Name)]
-        call = node.value
-        parser = call.func.id if isinstance(call.func, ast.Name) else ""
-        first = call.args[0] if call.args else None
-        parsedThisPort = (
-            parser == "parse_int_setting"
-            and isinstance(first, ast.Constant)
-            and first.value == port_var
-        )
-        if "PORT" in names and parsedThisPort:
+        if any(isinstance(t, ast.Name) and t.id == "PORT" for t in node.targets):
             return node
     return None
 
