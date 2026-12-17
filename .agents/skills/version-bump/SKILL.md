@@ -56,7 +56,7 @@ release, on the release's dev branch (e.g. `1.5-dev`):
 2. Add the placeholder entry to the **Release notes** section at the bottom
    of `README.md`, following the existing style:
    ```markdown
-   - **Work in progress; add release date when ready** (v1.5)
+   - **Work in progress; add release date when ready** [v1.5]
      - TODO: release notes for v1.5 release go here
    ```
 3. Run the suite and confirm green:
