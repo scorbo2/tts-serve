@@ -64,10 +64,11 @@ python tools/speak.py --server http://localhost:7500 \
   --ref-audio-transcript /path/to/transcript.txt
 ```
 
-You can also use `curl` to quickly verify server health:
+You can also quickly verify server health, with `curl` or the `speak.py` tool:
 
 ```
 curl http://localhost:7500/health
+python tools/speak.py --server http://localhost:7500 --health
 ```
 
 Every server has:
@@ -181,6 +182,7 @@ available in the `tools` directory:
 ```
 python3 speak.py -h # show general help
 python3 speak.py --server http://localhost:7500 --list-server-params # inspect capabilities
+python3 speak.py --server http://localhost:7500 --health # check the server is up
 ```
 
 ## Documentation
@@ -254,5 +256,4 @@ supplementing it with a newer/supplemental one. This avoids code/spec drift over
     its variable and refuses to start the server. Flag knobs no longer read an
     unrecognised value (`=ture`) as "off" (#100)
 - **Work in progress; add release date when ready** [v1.7]
-  - TODO: release notes for v1.7 release go here
-  
+  - Add `--health` option to `tools/speak.py` (#102)
