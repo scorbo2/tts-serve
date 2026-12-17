@@ -253,3 +253,5 @@ supplementing it with a newer/supplemental one. This avoids code/spec drift over
     a mistyped `<PREFIX>_PORT`, `LUX_TTS_THREADS` or `POCKET_TTS_QUANTIZE` names
     its variable and refuses to start the server. Flag knobs no longer read an
     unrecognised value (`=ture`) as "off" (#100)
+- **Work in progress; add release date when ready** (v1.7)
+  - TODO: release notes for v1.7 release go here
