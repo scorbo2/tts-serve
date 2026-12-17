@@ -288,6 +288,7 @@ block, on every engine, in one format.
       "default": null,
       "description": "Text to synthesize.",
       "min": null, "max": null, "step": null,
+      "min_exclusive": false, "max_exclusive": false,   // gt=/lt= vs ge=/le=
       "enum": null,
       "min_length": 1, "max_length": null,
       "item_type": null, "min_items": null, "max_items": null,

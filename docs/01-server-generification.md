@@ -231,6 +231,7 @@ Top level:
 | `type` | `string` \| `integer` \| `number` \| `boolean` \| `array` | |
 | `default` | any \| null | Model default; `null` = no default (required or random). |
 | `min` / `max` / `step` | number \| null | `step` from override map (JSON schema has no step). |
+| `min_exclusive` / `max_exclusive` | bool, default false | Whether the bound **excludes** its own value — a Pydantic `gt=`/`lt=`, which the JSON schema renders as `exclusiveMinimum`/`exclusiveMaximum` rather than `minimum`/`maximum`. When true, a widget's floor/ceiling must sit strictly *inside* the bound: offering the bound itself invites a `422` (see issue #95 — six engines divide their logits by `temperature`, and Hugging Face's `TemperatureLogitsWarper` rejects `0` outright, so `temperature: 0` was a documented-looking `min: 0.0` that always failed). Additive field: clients that ignore it behave exactly as before. |
 | `enum` | string[] \| null | For `string` params (e.g. `language`). |
 | `min_length` / `max_length` | int \| null | For `string` params. |
 | `item_type` / `min_items` / `max_items` | … \| null | For `array` params: flat scalar item type and item-count bounds. Nested arrays / object items are rejected at import (`DerivationError`). |
@@ -251,6 +252,12 @@ Top level:
 | `string` plain | text input |
 | `array` + scalar `item_type` | list input (repeatable per-item inputs); app may special-case well-known shapes (e.g. fixed-size numeric vectors → one labeled row per item, using `item_labels` when present) |
 | anything unrecognized | **raw-JSON escape hatch** (forward-compat rule, §3.5) |
+
+When `min_exclusive` / `max_exclusive` is true, do not offer the bound itself as
+a selectable value — clamp a slider's range to the next representable step
+inside it, or render the bound as excluded text. The server rejects it with a
+`422`, and a widget that invites the user into a guaranteed error is worse than
+one that shows a slightly narrower range.
 
 ## 5. Shared Package: `tts-engine-common`
 

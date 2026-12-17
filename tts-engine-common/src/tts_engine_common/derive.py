@@ -50,14 +50,24 @@ def _pick_type_branch(schema: dict[str, Any]) -> dict[str, Any]:
     raise DerivationError(f"Cannot derive a ParamSpec from unrecognized schema: {schema!r}")
 
 
-def _bound(branch: dict[str, Any], *keys: str) -> float | None:
-    """First numeric bound present, checking inclusive then exclusive keys."""
-    for key in keys:
+def _numeric_bound(
+    branch: dict[str, Any], inclusive_key: str, exclusive_key: str
+) -> tuple[float | None, bool]:
+    """Resolve one bound to ``(value, is_exclusive)``.
+
+    Pydantic emits ``minimum``/``maximum`` for ``ge``/``le`` and
+    ``exclusiveMinimum``/``exclusiveMaximum`` for ``gt``/``lt``, and never both
+    for one field. Collapsing the two keys into a bare number (as this used to)
+    made a ``gt=0.0`` field advertise ``min: 0.0``, so a client rendering a
+    spinner from the document could offer the exact value the server rejects
+    (issue #95). The flag is what keeps the document telling the truth.
+    """
+    for key, is_exclusive in ((inclusive_key, False), (exclusive_key, True)):
         value = branch.get(key)
         # bool is an int subclass in Python; JSON schema booleans are not numbers.
         if isinstance(value, (int, float)) and not isinstance(value, bool):
-            return float(value)
-    return None
+            return float(value), is_exclusive
+    return None, False
 
 
 def _enum_values(branch: dict[str, Any]) -> list[str] | None:
@@ -110,14 +120,19 @@ def spec_from_schema(name: str, schema: dict[str, Any]) -> ParamSpec:
         min_items = None
         max_items = None
 
+    min_value, min_exclusive = _numeric_bound(branch, "minimum", "exclusiveMinimum")
+    max_value, max_exclusive = _numeric_bound(branch, "maximum", "exclusiveMaximum")
+
     return ParamSpec(
         name=name,
         type=field_type,  # type: ignore[arg-type]  # checked against _SUPPORTED_TYPES above
         required=not has_default,
         default=schema.get("default"),
         description=schema.get("description", ""),
-        min=_bound(branch, "minimum", "exclusiveMinimum"),
-        max=_bound(branch, "maximum", "exclusiveMaximum"),
+        min=min_value,
+        max=max_value,
+        min_exclusive=min_exclusive,
+        max_exclusive=max_exclusive,
         enum=_enum_values(branch),
         min_length=branch.get("minLength"),
         max_length=branch.get("maxLength"),
