@@ -11,8 +11,21 @@ Unlike most tts-serve engines, LuxTTS has no transcript-of-the-reference
 field: the engine *always* transcribes the reference clip with Whisper
 (openai/whisper-base on GPU, whisper-tiny on CPU) and conditions on that
 transcription plus the audio features.  The `reference_text` core field is
-deliberately absent from this server, and every request pays the ASR
-inference cost (the ASR model itself loads once at startup).
+deliberately absent from this server (the ASR model itself loads once at
+startup).
+
+The encoded reference (Whisper transcript + audio features, from
+`encode_prompt()`) is cached per clip.  Sentence-streaming clients send the
+same voice clip with every sentence of a reply, and re-encoding it took
+~0.6 s per request on an RX 7800 XT — about as long as generating the speech
+itself at the default 4 steps.  The cache key is the clip's SHA-256 plus
+`prompt_duration` and `prompt_rms` (both change the encoding), so only the
+first request with a given clip pays the ASR cost.  The engine only *reads*
+the encoded prompt — neither generate path mutates it (`sample()` in
+zipvoice/models/zipvoice.py and zipvoice/onnx_modeling.py pad and slice it
+into fresh tensors) — so a cache hit gives the same audio as re-encoding,
+within the same GPU nondeterminism noted below.  LUX_TTS_PROMPT_CACHE_SIZE
+sets how many encodings are kept (default 8, 0 disables the cache).
 
 Likewise there is no language parameter in the engine API: its tokenizer
 auto-detects English and Chinese per text segment (other scripts are
@@ -70,6 +83,11 @@ Configuration (environment variables):
                          import time, so a typo fails before any download.
     LUX_TTS_THREADS      CPU ONNX thread count (CPU device only).
                          Default: 4
+    LUX_TTS_PROMPT_CACHE_SIZE
+                         How many encoded reference prompts to keep in memory
+                         (least recently used evicted first).  0 disables
+                         caching, so every request re-encodes its reference.
+                         Default: 8
     LUX_TTS_HOST         Bind host for `python server_luxTTS.py`.
                          Default: 0.0.0.0
     LUX_TTS_PORT         Bind port for `python server_luxTTS.py`.
@@ -97,11 +115,13 @@ Usage:
 from __future__ import annotations
 
 import base64
+import hashlib
 import io
 import os
 import random
 import threading
 import time
+from collections import OrderedDict
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import Literal
@@ -145,6 +165,9 @@ MODEL_NAME_OR_PATH = os.getenv("LUX_TTS_MODEL", "YatharthS/LuxTTS")
 DEVICE_ENV = "LUX_TTS_DEVICE"
 DEVICE_SETTING = os.getenv(DEVICE_ENV, "cuda")
 THREADS = parse_int_setting("LUX_TTS_THREADS", default="4")
+# Encoded reference prompts kept in memory (issue #62).  The range opinion
+# (>= 0; 0 disables) lives here, beside the knob (D11), not in the parser.
+PROMPT_CACHE_SIZE = parse_int_setting("LUX_TTS_PROMPT_CACHE_SIZE", default="8")
 
 # What this engine can serve; grammar rules are shared (docs/01 D8) and this
 # replaces the old membership tuple.
@@ -183,6 +206,10 @@ def _validate_config() -> None:
     if THREADS < 1:
         raise ValueError(
             f"LUX_TTS_THREADS must be a positive integer, got {THREADS}"
+        )
+    if PROMPT_CACHE_SIZE < 0:
+        raise ValueError(
+            f"LUX_TTS_PROMPT_CACHE_SIZE must be 0 or more, got {PROMPT_CACHE_SIZE}"
         )
 
 
@@ -389,12 +416,14 @@ CAPABILITIES = build_capabilities(
         "note": (
             "The engine transcribes the reference clip with Whisper "
             "(openai/whisper-base on GPU, whisper-tiny on CPU) — there is "
-            "no transcript field, and every request pays the ASR cost.  Only "
-            "the first prompt_duration seconds are used, transcription "
-            "included: a clip that opens with silence inside that window is a "
-            "400, so lead with speech (or raise prompt_duration).  Roughly "
-            "10 s of clean speech clones best.  The first request after "
-            "startup also pays a one-time librosa initialisation (~10 s)."
+            "no transcript field.  The server caches the encoded result per "
+            "clip (and prompt_duration/prompt_rms), so only the first request "
+            "with a given clip pays the ASR cost.  Only the first "
+            "prompt_duration seconds are used, transcription included: a clip "
+            "that opens with silence inside that window is a 400, so lead "
+            "with speech (or raise prompt_duration).  Roughly 10 s of clean "
+            "speech clones best.  The first request after startup also pays a "
+            "one-time librosa initialisation (~10 s)."
         ),
     },
     languages=None,  # no fixed list; two-letter codes (docs/02), not forwarded
@@ -419,6 +448,7 @@ async def lifespan(_app: FastAPI):
     _get_runtime()
     yield
     global _runtime
+    _prompt_cache.clear()  # cached prompts hold device tensors
     if _runtime is not None:
         del _runtime.model
         _runtime = None
@@ -472,6 +502,61 @@ _runtime: LuxTTSRuntime | None = None
 # per-call state — concurrent requests would stomp on each other.
 # Serialize synthesis; single-device throughput is the bottleneck anyway.
 _synthesis_lock = threading.Lock()
+
+
+class PromptCache:
+    """Least-recently-used cache of ``encode_prompt()`` results (issue #62).
+
+    ``encode_prompt()`` runs a Whisper transcription plus feature extraction
+    (~0.6 s per call on an RX 7800 XT, about half the wall-clock of a short
+    sentence), and sentence-streaming clients resend the same reference clip
+    with every sentence.  The engine has no cache of its own, so the server
+    keeps one.  The key is (SHA-256 of the reference clip, prompt_duration,
+    prompt_rms) — exactly the inputs ``process_audio`` consumes, so a
+different clip, a different conditioning window, or a different target RMS
+    is a different prompt, and none is ever confused with another.
+
+    Reuse is safe because the engine only *reads* the encoded prompt:
+    ``generate()`` (GPU) and ``generate_cpu()`` (ONNX) pad and slice it into
+    fresh tensors and never write to it, so a hit hands ``generate_speech()``
+    exactly what a re-encode would have.
+
+    Not thread-safe on its own — ``get``/``put`` are called only while
+    holding ``_synthesis_lock``.  ``max_entries`` of 0 disables caching (every
+    request re-encodes).  Entries hold device tensors, so the shutdown path
+    clears the cache along with the model.
+    """
+
+    def __init__(self, max_entries: int):
+        self.max_entries = max_entries
+        self._entries: OrderedDict[tuple, dict] = OrderedDict()
+
+    @staticmethod
+    def key(raw_audio: bytes, duration: float, rms: float) -> tuple:
+        return (hashlib.sha256(raw_audio).hexdigest(), float(duration), float(rms))
+
+    def get(self, key: tuple) -> dict | None:
+        encoded = self._entries.get(key)
+        if encoded is not None:
+            self._entries.move_to_end(key)
+        return encoded
+
+    def put(self, key: tuple, encoded: dict) -> None:
+        if self.max_entries <= 0:
+            return
+        self._entries[key] = encoded
+        self._entries.move_to_end(key)
+        while len(self._entries) > self.max_entries:
+            self._entries.popitem(last=False)
+
+    def clear(self) -> None:
+        self._entries.clear()
+
+    def __len__(self) -> int:
+        return len(self._entries)
+
+
+_prompt_cache = PromptCache(PROMPT_CACHE_SIZE)
 
 
 def _get_runtime() -> LuxTTSRuntime:
@@ -599,30 +684,57 @@ def synthesize(req: SynthesisRequest) -> SynthesisResponse:
 
     _check_reference_audio(raw_audio)
 
-    # The engine loads prompt audio from a file path (librosa).  One-shot
-    # engine — no path-keyed cache — so a UUID temp file cleaned up per
-    # request is fine (no content-hashing needed).
-    prompt_audio_path = write_temp_audio(raw_audio, _TEMP_AUDIO_DIR)
+    # The prompt cache is keyed by clip *content* (issue #62), not by this
+    # request's temp file, so the per-miss UUID staging below needs no
+    # content-hashing of its own.
+    cache_key = PromptCache.key(raw_audio, req.prompt_duration, req.prompt_rms)
+    # Written only on a cache miss: the engine loads prompt audio from a file
+    # path (librosa).
+    prompt_audio_path: str | None = None
 
     try:
-        # Time the actual synthesis call (ASR transcription included — it
-        # is part of the engine's per-request cost, not setup).
+        # Time the actual synthesis call.  On a cache miss this includes the
+        # ASR transcription — part of the request's cost, not setup.
         t0 = time.perf_counter()
 
         with _synthesis_lock:
-            seed_everything(seed)
             # Nothing for the engine to say?  Ask before the engine does: an
             # empty token list sends the duration prediction to zero (or,
             # on the ONNX/CPU graph, negative) frames of new audio, and the
             # vocoder aborts in its first Conv1d — a bare 500 no client can
             # act on.  Inside the lock: the engine tokenizer normalizes text
-            # through a shared, stateful inflect engine.
+            # through a shared, stateful inflect engine.  First in the lock,
+            # before the cache lookup: an unspeakable text rejects without
+            # staging or encoding anything.
             _check_text_is_speakable(fid, runtime, req.text)
-            encoded_prompt = runtime.model.encode_prompt(
-                prompt_audio_path,
-                duration=req.prompt_duration,
-                rms=req.prompt_rms,
-            )
+            encoded_prompt = _prompt_cache.get(cache_key)
+            if encoded_prompt is None:
+                prompt_audio_path = write_temp_audio(raw_audio, _TEMP_AUDIO_DIR)
+                encoded_prompt = runtime.model.encode_prompt(
+                    prompt_audio_path,
+                    duration=req.prompt_duration,
+                    rms=req.prompt_rms,
+                )
+                # Cached before the transcription check below on purpose: the
+                # cache is a memo of encode_prompt(), and a clip that yields no
+                # transcript yields the same (empty) prompt next time — the 400
+                # verdict stays stable and a known-bad clip is not re-encoded.
+                _prompt_cache.put(cache_key, encoded_prompt)
+                logger.info(
+                    "[{}] Reference encoded (prompt cache miss; {} clip(s) cached)",
+                    fid,
+                    len(_prompt_cache),
+                )
+            else:
+                logger.info(
+                    "[{}] Reference taken from the prompt cache (not re-encoded)",
+                    fid,
+                )
+            # Seed after the encode-or-hit, right before generation: the seed
+            # then governs only the solver's noise, so a cache hit and a miss
+            # give the same audio for the same seed — any RNG use inside
+            # encoding would otherwise make them diverge.
+            seed_everything(seed)
             # Same failure class, one step later: if Whisper found no "en"/"zh"
             # speech in the clip's transcribable window, the prompt token count
             # is 0 and the duration prediction divides by it.
@@ -677,8 +789,10 @@ def synthesize(req: SynthesisRequest) -> SynthesisResponse:
         logger.error("[{}] Synthesis failed: {}", fid, exc, exc_info=True)
         raise HTTPException(status_code=500, detail=f"{exc} [fid {fid}]")
     finally:
-        # Clean up the temporary reference audio file.
-        cleanup_temp(prompt_audio_path)
+        # Clean up the temporary reference audio file — a cache miss only;
+        # a hit never wrote one.
+        if prompt_audio_path is not None:
+            cleanup_temp(prompt_audio_path)
 
 
 # ---------------------------------------------------------------------------

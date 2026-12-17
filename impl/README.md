@@ -49,6 +49,7 @@ sixteen servers accept the same spellings and fail the same way:
 | `<PREFIX>_PORT` (every server) | a whole number | `export VELVET_VOICE_PORT=8500` |
 | `INDEXTTS_USE_BF16`, `INDEXTTS_USE_QWEN_EMO`, `BREEZEBLUE_FAST_ALL`, `MING3_TTS_TEXT_NORMALIZATION`, `POCKET_TTS_QUANTIZE` | `1`/`0`, `true`/`false`, `yes`/`no`, `on`/`off` — case and padding don't matter | `export POCKET_TTS_QUANTIZE=on` |
 | `LUX_TTS_THREADS` | a whole number (and ≥ 1, which is LuxTTS's own rule) | `export LUX_TTS_THREADS=8` |
+| `LUX_TTS_PROMPT_CACHE_SIZE` | a whole number (and ≥ 0; `0` disables the encoded-prompt cache, LuxTTS's own rule) | `export LUX_TTS_PROMPT_CACHE_SIZE=16` |
 | `VELVET_VOICE_FLOW_GAIN` | a number (finite and positive, which is VelvetVoice's own rule) | `export VELVET_VOICE_FLOW_GAIN=0.9` |
 
 ```
@@ -177,10 +178,12 @@ server's own `GET /capabilities`.
   best-effort: the engine's inference API has no seed parameter.
 
 - **[LuxTTS](server_luxTTS.md)** — 48 kHz.
-  No `reference_text`: the engine transcribes the clip with Whisper on *every*
-  request. Text the tokenizer empties is a `422`, and a clip with nothing
-  transcribable inside its `prompt_duration` window (not its whole length) is a
-  `400`. No language forwarding; `return_smooth` swaps the vocoder head.
+  No `reference_text`: the engine transcribes the clip with Whisper, but the
+  server caches the encoded result per clip (`LUX_TTS_PROMPT_CACHE_SIZE`,
+  default 8), so repeated clips pay the ASR cost only once. Text the tokenizer
+  empties is a `422`, and a clip with nothing transcribable inside its
+  `prompt_duration` window (not its whole length) is a `400`. No language
+  forwarding; `return_smooth` swaps the vocoder head.
 
 - **[VoxCPM](server_voxcpm.md)** — 48 kHz.
   Three modes: voice design, controllable cloning, ultimate cloning. Unlike most
