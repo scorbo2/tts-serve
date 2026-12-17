@@ -31,8 +31,20 @@ class ParamSpec(BaseModel):
     )
     default: Any = Field(None, description="Default value, when not required. null means 'no default'.")
     description: str = ""
-    min: float | None = Field(None, description="Inclusive lower bound (number/integer only).")
-    max: float | None = Field(None, description="Inclusive upper bound (number/integer only).")
+    min: float | None = Field(None, description="Lower bound (number/integer only); see min_exclusive.")
+    max: float | None = Field(None, description="Upper bound (number/integer only); see max_exclusive.")
+    min_exclusive: bool = Field(
+        False,
+        description=(
+            "Whether `min` excludes its own value (a Pydantic `gt=`, not `ge=`). "
+            "A client must not offer `min` itself as a selectable value when "
+            "this is true — the server rejects it."
+        ),
+    )
+    max_exclusive: bool = Field(
+        False,
+        description="Whether `max` excludes its own value (a Pydantic `lt=`, not `le=`).",
+    )
     step: float | None = Field(None, description="Suggested UI step for number inputs.")
     enum: list[str] | None = Field(None, description="Allowed string values (enum/Literal fields).")
     min_length: int | None = Field(None, description="Minimum string length.")
@@ -57,6 +69,28 @@ class ParamSpec(BaseModel):
         description="'common' fields come from the shared vocabulary; 'engine' fields are engine-specific.",
     )
     advanced: bool = Field(False, description="UI hint: tuck this parameter into an advanced section.")
+
+    @model_validator(mode="after")
+    def _check_exclusive_bounds(self) -> ParamSpec:
+        """Reject an exclusivity flag on a bound that does not exist.
+
+        ``min_exclusive`` means "the value of ``min`` is not acceptable", which
+        says nothing without a ``min`` to exclude. The derivation only ever sets
+        a flag alongside the bound it describes, so this guards the *override*
+        path: a hand-written ``{"min_exclusive": true}`` must fail at import
+        time rather than publish a bound that was never there.
+        """
+        unbound = [
+            flag
+            for flag, bound in (("min_exclusive", self.min), ("max_exclusive", self.max))
+            if bound is None and getattr(self, flag)
+        ]
+        if unbound:
+            raise ValueError(
+                f"{', '.join(unbound)} for {self.name!r} describes a bound that "
+                "is null — exclusivity is meaningless without the bound itself"
+            )
+        return self
 
     @model_validator(mode="after")
     def _check_item_labels(self) -> ParamSpec:

@@ -163,6 +163,16 @@ def test_synthesize_cfg_weight_above_range_rejected(client):
     assert _post(client, payload).status_code == 422
 
 
+def test_synthesize_temperature_zero_rejected(client):
+    # Issue #95: T3.inference() scales the logits by 1/temperature with no
+    # guard of its own, so 0 turns every probability into NaN and sampling
+    # dies mid-generation as a 500.  The engine has no greedy switch, so
+    # there is no sane value to forward: refuse it at the boundary.
+    payload = _valid_payload()
+    payload["temperature"] = 0
+    assert _post(client, payload).status_code == 422
+
+
 # ---------------------------------------------------------------------------
 # POST /synthesize — reference-audio pre-flight (400).  The handler runs up to
 # the audio check, so the (stubbed) runtime is faked out to skip model load.

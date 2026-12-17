@@ -228,6 +228,16 @@ def test_synthesize_negative_temperature_rejected(client):
     assert _post(client, payload).status_code == 422
 
 
+def test_synthesize_zero_temperature_accepted_because_it_is_the_engine_default():
+    # Issue #95 deliberately does NOT apply here.  Ming's ``temperature`` is
+    # not a logits temperature: the flow-matching sampler scales its SDE term
+    # by ``sigma * sqrt(temperature)``, so 0 removes the noise entirely and is
+    # the engine's own default (greedy).  Copying a ``gt=0.0`` bound over from
+    # the sampling engines would reject the value every default request uses.
+    assert srv.DEFAULT_TEMPERATURE == 0.0
+    assert srv.SynthesisRequest(**_valid_payload(), temperature=0.0)
+
+
 # ---------------------------------------------------------------------------
 # POST /synthesize — reference-audio pre-flight (400)
 # ---------------------------------------------------------------------------
