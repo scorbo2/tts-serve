@@ -2,13 +2,13 @@
 
 These exercise the HTTP surface that does NOT require a loaded model:
 /capabilities (snapshot), /health, the landing page, request-body validation
-(422s), the reference-audio pre-flight checks (400s), and the prompt cache
-around the expensive ``encode_prompt()`` call (issue #62) via a recording fake
-engine.  Synthesis itself needs a real model + GPU, so it is intentionally out
-of scope here.
+(422s), the reference-audio pre-flight checks (400s), the prompt cache
+around the expensive ``encode_prompt()`` call (issue #62), and the
+tail_padding speed solve that keeps short sentences from being clipped
+(issue #63) — all via a recording fake engine.  Synthesis itself needs a
+real model + GPU, so it is intentionally out of scope here.
 """
 
-import types
 from pathlib import Path
 
 import pytest
@@ -326,10 +326,13 @@ class _FakeEngine:
 def fake_engine(monkeypatch):
     """Install a fake loaded runtime; hands back the engine for assertions."""
     engine = _FakeEngine()
+    # The real runtime dataclass, not a stand-in: the server reads
+    # frame_shift_s off it (tail_padding), and the dataclass default is the
+    # same 256/24000 the loaded engine reports.
     monkeypatch.setattr(
         srv,
         "_runtime",
-        types.SimpleNamespace(
+        srv.LuxTTSRuntime(
             model=engine, sample_rate=srv.SAMPLE_RATE, device=srv.DEVICE
         ),
     )
@@ -447,6 +450,9 @@ def test_synthesize_generate_speech_receives_every_tuning_parameter_of_the_reque
             "return_smooth": True,
             "prompt_duration": 8.0,
             "prompt_rms": 0.01,
+            # 0 keeps the forwarded speed exactly the requested one; the
+            # padding tests below pin the padded path separately.
+            "tail_padding": 0.0,
         }
     )
 
@@ -803,3 +809,140 @@ def test_seed_is_applied_after_encoding_so_hits_and_misses_match(
     # the seed governs only the solver's noise, so both requests produce the
     # same audio for seed 42 even though the second skipped encoding.
     assert order == ["encode", "seed", "seed"]
+
+
+# ---------------------------------------------------------------------------
+# POST /synthesize — tail_padding (issue #63): extra time on the engine's
+# length estimate, so one- or two-word sentences are not clipped mid-word.
+#
+# The engine fixes the output length *before* generating it, from the
+# reference clip's average speaking rate times the text's token count (and an
+# internal hard-coded 1.3 speed-up).  The server's fix passes a slightly lower
+# speed that makes the engine's own formula produce tail_padding extra seconds.
+# The formula tests check padded_speed() against a fresh copy of the engine's
+# estimate — never against padded_speed() itself — and the handler tests pin
+# that the solved speed is what reaches generate_speech(), with the counts
+# taken from the engine's own tokenizer and the encoded reference.
+# ---------------------------------------------------------------------------
+
+
+def test_synthesize_tail_padding_below_range_rejected(client):
+    payload = _valid_payload()
+    payload["tail_padding"] = -0.1
+    assert _post(client, payload).status_code == 422
+
+
+def test_synthesize_tail_padding_above_range_rejected(client):
+    payload = _valid_payload()
+    payload["tail_padding"] = 2.5
+    assert _post(client, payload).status_code == 422
+
+
+def _engine_text_frames(prompt_frames, prompt_tokens, text_tokens, passed_speed):
+    """The engine's own length estimate for the text part of its output —
+    zipvoice's ``forward_text_inference_ratio_duration``, including the
+    hard-coded speed factor ``generate()``/``generate_cpu()`` apply before
+    sizing.  A fresh copy of the engine's formula on purpose: padded_speed()
+    is checked against *this*, not against itself."""
+    return (
+        prompt_frames
+        / prompt_tokens
+        * text_tokens
+        / (passed_speed * srv.ENGINE_SPEED_FACTOR)
+    )
+
+
+@pytest.mark.parametrize("text_tokens", [3, 12, 150])
+@pytest.mark.parametrize("speed", [0.8, 1.0, 1.5])
+def test_padded_speed_makes_the_engine_estimate_exactly_the_padding_longer(
+    text_tokens, speed
+):
+    # GIVEN the engine's ratio-duration formula and a padding in feature
+    # frames,
+    prompt_frames, prompt_tokens, pad_frames = 940.0, 110, 28.0
+    # WHEN padded_speed() solves the formula for the speed that adds it,
+    padded = srv.padded_speed(
+        prompt_frames, prompt_tokens, text_tokens, speed, pad_frames
+    )
+    before = _engine_text_frames(prompt_frames, prompt_tokens, text_tokens, speed)
+    after = _engine_text_frames(prompt_frames, prompt_tokens, text_tokens, padded)
+    # THEN the engine's estimate at the returned speed is exactly the old
+    # estimate plus the padding — and the speed really did come down.
+    assert after == pytest.approx(before + pad_frames)
+    assert padded < speed
+
+
+def test_padded_speed_matters_most_for_short_texts():
+    # The same padding is a large share of a one-word sentence and a small
+    # share of a long one, so short texts are slowed down far more — the
+    # property that makes a constant pad beat lowering speed globally.
+    short = srv.padded_speed(940.0, 110, 3, 1.0, 28.0)
+    long = srv.padded_speed(940.0, 110, 150, 1.0, 28.0)
+    assert short < long < 1.0
+    assert long > 0.9
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        (940.0, 110, 12, 1.0, 0.0),  # no padding requested
+        (940.0, 110, 0, 1.0, 28.0),  # empty text tokens
+        (940.0, 0, 12, 1.0, 28.0),  # empty prompt tokens
+        (0.0, 110, 12, 1.0, 28.0),  # empty prompt features
+    ],
+)
+def test_padded_speed_degenerate_inputs_keep_speed(args):
+    assert srv.padded_speed(*args) == args[3]
+
+
+def test_synthesize_default_tail_padding_forwards_a_lowered_speed(
+    client, fake_engine
+):
+    # GIVEN a request with no tail_padding (the 0.3 s default applies) at
+    # speed 1.0, and the fake engine's counts (7 prompt frames, 2 prompt
+    # tokens, 3 text tokens),
+    payload = _valid_payload()
+    payload["speed"] = 1.0
+    # WHEN it is synthesized,
+    response = _post(client, payload)
+    # THEN the engine is asked for the speed that makes its own length
+    # estimate 0.3 s longer — not the requested 1.0.
+    assert response.status_code == 200
+    forwarded = fake_engine.generate_kwargs["speed"]
+    expected = srv.padded_speed(
+        7.0, 2, 3, 1.0, 0.3 / srv.DEFAULT_FRAME_SHIFT_S
+    )
+    assert forwarded == pytest.approx(expected)
+    assert forwarded < 1.0
+
+
+def test_synthesize_zero_tail_padding_forwards_speed_unchanged(client, fake_engine):
+    payload = _valid_payload()
+    payload["speed"] = 1.2
+    payload["tail_padding"] = 0.0
+    assert _post(client, payload).status_code == 200
+    assert fake_engine.generate_kwargs["speed"] == 1.2
+
+
+def test_synthesize_tail_padding_fails_open_on_an_unexpected_encode_shape(
+    client, fake_engine
+):
+    # GIVEN an encode dict whose prompt_tokens are not subscriptable — a
+    # shape the engine has never produced (the pre-flight tests above pin
+    # the same shape staying a 200),
+    class _TensorLike:
+        def __iter__(self):
+            raise RuntimeError("Boolean value of Tensor is ambiguous")
+
+    fake_engine.prompt_tokens = _TensorLike()
+    payload = _valid_payload()
+    payload["speed"] = 0.9
+
+    # WHEN the request is synthesized,
+    response = _post(client, payload)
+
+    # THEN the padding computation fails open to the requested speed rather
+    # than 500-ing a valid request — a server-side workaround must not
+    # become the new failure mode.
+    assert response.status_code == 200
+    assert fake_engine.generate_kwargs["speed"] == 0.9

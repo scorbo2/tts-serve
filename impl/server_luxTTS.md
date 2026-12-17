@@ -35,6 +35,16 @@ Quick stats:
     ["Nothing to speak"](#nothing-to-speak).
   - the first request after startup also pays a one-time librosa
     initialisation (~10 s).
+  - `tail_padding` (default 0.3 s) stops very short sentences from being cut
+    off (issue #63). The engine fixes the output length before generating it,
+    from the reference's average speaking rate times the text's token count
+    (and an internal hard-coded 1.3x speed-up), so a one- or two-word sentence
+    gets too little time and ends mid-word ("Indeed." came out at 0.32 s).
+    The server adds `tail_padding` seconds to that estimate by passing a
+    slightly lower `speed` — the engine's own length formula, solved for the
+    speed that yields the padded length — so no engine internals are patched
+    and CPU and GPU behave the same. Long sentences only gain a short trailing
+    pause; `0` gives the engine's original behaviour.
 
 ## Nothing to speak
 
