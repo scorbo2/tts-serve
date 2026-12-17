@@ -196,7 +196,7 @@
       "type": "number",
       "required": false,
       "default": null,
-      "description": "Sampling temperature, overriding the preset (preset defaults: stable 0.8, expressive 0.9).",
+      "description": "Sampling temperature, overriding the preset (preset defaults: stable 0.8, expressive 0.9).  Must be positive when given: the engine's processor list hands it to Hugging Face TemperatureLogitsWarper, which rejects 0 outright (500).  The upstream server's own API floors this at 0.3.",
       "min": 0.0,
       "max": 2.0,
       "step": 0.05,

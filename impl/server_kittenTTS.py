@@ -345,11 +345,14 @@ class SynthesisRequest(BaseModel):
     )
     temperature: float | None = Field(
         None,
-        ge=0.0,
+        gt=0.0,
         le=2.0,
         description=(
             "Sampling temperature, overriding the preset (preset defaults: "
-            "stable 0.8, expressive 0.9)."
+            "stable 0.8, expressive 0.9).  Must be positive when given: the "
+            "engine's processor list hands it to Hugging Face "
+            "TemperatureLogitsWarper, which rejects 0 outright (500).  The "
+            "upstream server's own API floors this at 0.3."
         ),
     )
     top_p: float | None = Field(

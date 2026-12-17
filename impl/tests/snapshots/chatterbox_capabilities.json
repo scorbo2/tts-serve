@@ -187,7 +187,7 @@
       "type": "number",
       "required": false,
       "default": 0.8,
-      "description": "Sampling temperature for the T3 language model.",
+      "description": "Sampling temperature for the T3 language model.  Must be positive: T3.inference() scales the logits by 1/temperature with no guard of its own, so 0 turns every probability into NaN and sampling dies mid-generation (500).  This server has no greedy switch \u2014 send a small positive value instead.",
       "min": 0.0,
       "max": 2.0,
       "step": 0.05,

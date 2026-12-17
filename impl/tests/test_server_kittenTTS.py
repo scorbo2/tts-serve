@@ -204,6 +204,16 @@ def test_synthesize_temperature_above_range_rejected(client):
     assert _post(client, payload).status_code == 422
 
 
+def test_synthesize_temperature_zero_rejected(client):
+    # Issue #95: build_logits_processors() hands a non-1.0 temperature to
+    # Hugging Face TemperatureLogitsWarper, which rejects 0 outright, so the
+    # engine raises instead of decoding.  (Upstream's own server floors this
+    # at 0.3; we only refuse the value that cannot work.)
+    payload = _valid_payload()
+    payload["temperature"] = 0
+    assert _post(client, payload).status_code == 422
+
+
 def test_synthesize_top_p_above_range_rejected(client):
     payload = _valid_payload()
     payload["top_p"] = 1.5

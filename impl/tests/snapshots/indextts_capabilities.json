@@ -217,7 +217,7 @@
       "type": "number",
       "required": false,
       "default": null,
-      "description": "Sampling temperature.  Omit for the engine default (0.8).",
+      "description": "Sampling temperature.  Omit for the engine default (0.8).  Must be positive when given: the engine forwards it to Hugging Face TemperatureLogitsWarper, which rejects 0 outright (500) \u2014 omit the field rather than sending zero.",
       "min": 0.0,
       "max": 2.0,
       "step": 0.05,

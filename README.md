@@ -256,4 +256,5 @@ supplementing it with a newer/supplemental one. This avoids code/spec drift over
     its variable and refuses to start the server. Flag knobs no longer read an
     unrecognised value (`=ture`) as "off" (#100)
 - **Work in progress; add release date when ready** [v1.7]
+  - Reject temperature of 0 for servers that can't handle it (#95)
   - Add `--health` option to `tools/speak.py` (#102)

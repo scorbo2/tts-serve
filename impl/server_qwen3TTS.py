@@ -226,9 +226,13 @@ class SynthesisRequest(BaseModel):
     )
     temperature: float | None = Field(
         None,
-        ge=0.0,
+        gt=0.0,
         le=2.0,
-        description="Sampling temperature.  Omit for the engine default.",
+        description=(
+            "Sampling temperature.  Omit for the engine default.  Must be "
+            "positive when given: the engine hands it to Hugging Face "
+            "TemperatureLogitsWarper, which rejects 0 outright (500)."
+        ),
     )
     top_p: float | None = Field(
         None,
