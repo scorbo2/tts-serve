@@ -183,7 +183,11 @@ server's own `GET /capabilities`.
   default 8), so repeated clips pay the ASR cost only once. Text the tokenizer
   empties is a `422`, and a clip with nothing transcribable inside its
   `prompt_duration` window (not its whole length) is a `400`. No language
-  forwarding; `return_smooth` swaps the vocoder head.
+  forwarding; `return_smooth` swaps the vocoder head. `tail_padding`
+  (default 0.3 s) adds constant time to the engine's output-length estimate,
+  which is sized from the reference's average speaking rate and leaves
+  one- or two-word sentences too short — they end mid-word; `0` is the
+  engine's own estimate.
 
 - **[VoxCPM](server_voxcpm.md)** — 48 kHz.
   Three modes: voice design, controllable cloning, ultimate cloning. Unlike most
