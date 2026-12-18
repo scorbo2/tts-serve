@@ -13,6 +13,7 @@ import base64
 import json
 import os
 import types
+import urllib.error
 from pathlib import Path
 
 import pytest
@@ -459,6 +460,19 @@ def test_add_dynamic_arguments_withHelpParam_warnsAndSkipsInsteadOfCrashing(caps
     names = speak.add_dynamic_arguments(parser, caps)
     assert names == []
     assert "Warning: Server returned a reserved parameter name help; ignoring it." in capsys.readouterr().out
+
+
+def test_add_dynamic_arguments_withHealthParam_warnsAndSkips(capsys):
+    # GIVEN a server advertising a parameter named 'health' — which is now a
+    #      reserved flag of this script (--health)
+    # WHEN dynamic arguments are registered
+    # THEN it is skipped with the reserved-name warning, not an argparse
+    #      "conflicting option string" crash
+    parser = speak.build_base_parser()
+    caps = {"parameters": [{"name": "health", "type": "string", "required": False}]}
+    names = speak.add_dynamic_arguments(parser, caps)
+    assert names == []
+    assert "Warning: Server returned a reserved parameter name health; ignoring it." in capsys.readouterr().out
 
 
 def test_add_dynamic_arguments_withEnum_acceptsValidChoice():
@@ -1456,6 +1470,185 @@ def test_format_server_params_withReservedParam_marksItIgnored():
     text = speak.format_server_params(caps)
     assert "--timeout" in text
     assert "[ignored by this script: reserved flag name]" in text
+
+
+# ---------------------------------------------------------------------------
+# Health probe (--health)
+# ---------------------------------------------------------------------------
+
+
+def _health_document(**overrides) -> dict:
+    """A /health body in the frozen CoreHealthResponse shape."""
+    health = {
+        "status": "ok",
+        "serverType": "Chatterbox",
+        "model": "ResXCero",
+        "device": "cuda",
+        "version": "1.6",
+    }
+    health.update(overrides)
+    return health
+
+
+def test_main_withHealth_printsReportHitsOnlyHealthEndpointAndSkipsSynthesis(monkeypatch, capsys):
+    # GIVEN a frozen-core /health document and spies on all network calls
+    health = _health_document()
+    urls: list[str] = []
+    posted: list[dict] = []
+    monkeypatch.setattr(speak, "fetch_json", lambda url, timeout: (urls.append(url), health)[1])
+    monkeypatch.setattr(
+        speak, "post_json", lambda url, payload, timeout: posted.append(payload) or {}
+    )
+
+    # WHEN the user asks for the health probe (no text, no --ref-audio!)
+    code = speak.main(["--server", "http://10.0.0.5:8000/", "--health"])
+
+    # THEN exit 0, only /health was hit (not even /capabilities), nothing was
+    #      POSTed, and the report shows the server's own fields
+    assert code == 0
+    assert urls == ["http://10.0.0.5:8000/health"]
+    assert posted == []
+    out = capsys.readouterr().out
+    assert "Server health:" in out
+    assert "status: ok" in out
+    assert "serverType: Chatterbox" in out
+    assert "version: 1.6" in out
+
+
+def test_main_withHealth_andText_probesHealthWithoutSynthesizing(monkeypatch, capsys):
+    # GIVEN text on the command line alongside --health
+    health = _health_document()
+    posted: list[dict] = []
+    monkeypatch.setattr(speak, "fetch_json", lambda url, timeout: health)
+    monkeypatch.setattr(
+        speak, "post_json", lambda url, payload, timeout: posted.append(payload) or {}
+    )
+
+    # WHEN the user asks for the health probe with text present
+    code = speak.main(["Hello", "--server", "http://x", "--health"])
+
+    # THEN the probe short-circuits: exit 0 and nothing is POSTed
+    assert code == 0
+    assert posted == []
+    assert "Server health:" in capsys.readouterr().out
+
+
+def test_main_withHealth_andListServerParams_healthRunsFirst(monkeypatch, capsys):
+    # GIVEN both probe flags on one command line
+    urls: list[str] = []
+
+    def fake_fetch(url, timeout):
+        urls.append(url)
+        return _health_document() if url.endswith("/health") else _caps("dots_capabilities.json")
+
+    monkeypatch.setattr(speak, "fetch_json", fake_fetch)
+
+    # WHEN main runs
+    code = speak.main(["--server", "http://x", "--health", "--list-server-params"])
+
+    # THEN --health short-circuits first: only /health was fetched and the
+    #      health report (not the params summary) was printed
+    assert code == 0
+    assert urls == ["http://x/health"]
+    out = capsys.readouterr().out
+    assert out.startswith("Server health:")
+    assert "Parameters" not in out
+
+
+def test_main_withHealth_whenServerUnreachable_exits1WithCleanError(monkeypatch, capsys):
+    # GIVEN a server that refuses connections — stubbed at the urlopen layer
+    #      (not _http itself) so the real URLError -> SpeakError conversion
+    #      inside _http is what runs
+    def refuse(request, timeout=None):
+        raise urllib.error.URLError("connection refused")
+
+    monkeypatch.setattr(speak.urllib.request, "urlopen", refuse)
+
+    # WHEN the health probe runs
+    code = speak.main(["--server", "http://10.0.0.5:8000", "--health"])
+
+    # THEN it is the tool's standard clean exit-1 error, not a traceback
+    assert code == 1
+    err = capsys.readouterr().err
+    assert "Failed to connect to server" in err
+    assert "connection refused" in err
+
+
+def test_main_withHealth_whenServerReturns503_exits1WithStatus(monkeypatch, capsys):
+    # GIVEN a server whose /health answers 503
+    monkeypatch.setattr(speak, "_http", lambda url, data, timeout: (503, b'{"detail":"down"}'))
+
+    # WHEN the health probe runs
+    code = speak.main(["--server", "http://x", "--health"])
+
+    # THEN the failure is reported with the status code (fetch_json's path)
+    assert code == 1
+    assert "HTTP 503" in capsys.readouterr().err
+
+
+def test_main_withHealth_nonObjectDocument_exits1(monkeypatch, capsys):
+    # GIVEN a /health body that is valid JSON but not an object (a misrouted
+    #      URL or chatty gateway can return one)
+    monkeypatch.setattr(speak, "fetch_json", lambda url, timeout: ["not", "an", "object"])
+
+    # WHEN the health probe runs
+    code = speak.main(["--server", "http://x", "--health"])
+
+    # THEN it fails with the same clean document-shape error as capabilities
+    assert code == 1
+    assert "non-object health document" in capsys.readouterr().err
+
+
+def test_main_withOnlyServerEnvVar_andHealth_queriesEnvValue(monkeypatch, capsys):
+    # GIVEN the server only via the env var
+    urls: list[str] = []
+    monkeypatch.setenv(speak.SERVER_ENV_VAR, "http://env.example:8000")
+    monkeypatch.setattr(
+        speak, "fetch_json", lambda url, timeout: (urls.append(url), _health_document())[1]
+    )
+
+    # WHEN the user asks for the health probe (no --server on the CLI)
+    code = speak.main(["--health"])
+
+    # THEN the probe works and queries the env var's URL (same rule as
+    #      --list-server-params)
+    assert code == 0
+    assert urls == ["http://env.example:8000/health"]
+
+
+def test_format_health_withCoreFields_rendersInFrozenCoreOrder():
+    # GIVEN a health document with exactly the frozen core fields
+    # WHEN the report is rendered
+    # THEN the fields appear in CoreHealthResponse order
+    text = speak.format_health(_health_document())
+    positions = [
+        text.index(field) for field in ("status", "serverType", "model", "device", "version")
+    ]
+    assert positions == sorted(positions)
+
+
+def test_format_health_withEngineExtras_rendersThemAfterCoreFieldsSorted():
+    # GIVEN a future engine that subclasses the health core with extras
+    health = _health_document(queued_requests=3, warm=True)
+
+    # WHEN the report is rendered
+    text = speak.format_health(health)
+
+    # THEN the extras render generically (json.dumps for non-strings), after
+    #      the core fields, in sorted order
+    assert text.index("version") < text.index("queued_requests") < text.index("warm")
+    assert "queued_requests: 3" in text
+    assert "warm: true" in text
+
+
+def test_format_health_withMissingCoreFields_rendersOnlyWhatWasFound():
+    # GIVEN a server that sent only part of the core (should not happen with
+    #      tts-engine-common servers, but the report must not invent fields)
+    # WHEN the report is rendered
+    text = speak.format_health({"status": "ok"})
+
+    # THEN only the present field is rendered
+    assert text == "Server health:\n  status: ok"
 
 
 # ---------------------------------------------------------------------------

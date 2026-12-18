@@ -8,8 +8,12 @@ Quick stats:
 - **Notes**:
   - reference audio transcript **not needed** — the engine always transcribes
     the reference clip itself with Whisper (openai/whisper-base on GPU,
-    whisper-tiny on CPU), so there is no `reference_text` field and every
-    request pays the ASR cost.
+    whisper-tiny on CPU), so there is no `reference_text` field. The server
+    caches the encoded reference per clip, so only the first request with a
+    given clip (and `prompt_duration`/`prompt_rms`) pays the ASR cost; later
+    ones reuse it (~0.6 s saved per request on an RX 7800 XT). Set
+    `LUX_TTS_PROMPT_CACHE_SIZE` (default 8 clips) to change how many are
+    kept, or `0` to disable the cache.
   - the engine has **no language parameter**: its tokenizer auto-detects
     English and Chinese per text segment (other scripts are dropped). The
     API accepts any two-letter `language` code for consistency but does not
@@ -31,6 +35,20 @@ Quick stats:
     ["Nothing to speak"](#nothing-to-speak).
   - the first request after startup also pays a one-time librosa
     initialisation (~10 s).
+  - `tail_padding` (default 0.3 s) stops very short sentences from being cut
+    off (issue #63). The engine fixes the output length before generating it,
+    from the reference's average speaking rate times the text's token count
+    (and an internal hard-coded 1.3x speed-up), so a one- or two-word sentence
+    gets too little time and ends mid-word ("Indeed." came out at 0.32 s).
+    The server adds `tail_padding` seconds to that estimate by passing a
+    slightly lower `speed` — the engine's own length formula, solved for the
+    speed that yields the padded length — so no engine internals are patched
+    and CPU and GPU behave the same. Long sentences only gain a short trailing
+    pause; `0` gives the engine's original behaviour. The solve is floored at
+    the `speed` field's own minimum (0.1): a one-word sentence at the 2 s
+    maximum would otherwise ask the engine for a speed this server's own
+    `/capabilities` declares invalid, so such a request gets as much padding as
+    the floor allows and a log line saying so.
 
 ## Nothing to speak
 
@@ -169,7 +187,8 @@ pipeline and the model also carry per-call state.
 
 Both pre-flight guards (see [Nothing to speak](#nothing-to-speak)) run inside
 the same lock, which is why a `422` for unspeakable text arrives in queue order
-rather than immediately.
+rather than immediately. The prompt cache is likewise touched only inside that
+lock.
 
 ## Installation
 
@@ -292,3 +311,18 @@ The CPU path is ONNX-based and takes a thread count:
 export LUX_TTS_THREADS=8
 python impl/server_luxTTS.py
 ```
+
+### Encoded-reference cache size
+
+`encode_prompt()` (Whisper + feature extraction) is memoized per clip, and this
+is how many encodings are kept — least recently used evicted first:
+
+```
+export LUX_TTS_PROMPT_CACHE_SIZE=16
+python impl/server_luxTTS.py
+```
+
+A whole number ≥ 0; `0` disables the cache, so every request re-encodes its
+reference clip (useful when measuring the ASR cost itself). The default is `8`.
+Entries hold device tensors and are released at shutdown. A negative value stops
+the server at startup with a message naming `LUX_TTS_PROMPT_CACHE_SIZE`.

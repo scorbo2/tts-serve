@@ -146,6 +146,16 @@ def test_synthesize_temperature_above_range_rejected(client):
     assert _post(client, payload).status_code == 422
 
 
+def test_synthesize_temperature_zero_rejected(client):
+    # Issue #95: T3.inference() divides the logits by temperature with no
+    # guard, so 0 makes every probability NaN and generation dies as a 500.
+    # The engine does not offer a greedy switch, so there is nothing sane to
+    # forward: refuse at the boundary instead.
+    payload = _valid_payload()
+    payload["temperature"] = 0
+    assert _post(client, payload).status_code == 422
+
+
 def test_synthesize_top_p_above_range_rejected(client):
     payload = _valid_payload()
     payload["top_p"] = 1.5

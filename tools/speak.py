@@ -13,6 +13,7 @@ Usage:
     python tools/speak.py "Bonjour le monde" --server http://10.0.0.5:7500 \
         --persona-dir ./alice --language fr --output-file greeting.wav
     python tools/speak.py --server http://10.0.0.5:7500 --list-server-params
+    python tools/speak.py --server http://10.0.0.5:7500 --health
 
 `--server` and `--persona-dir` may also come from the TTS_SPEAK_SERVER and
 TTS_SPEAK_PERSONA_DIR environment variables; an explicit flag always wins,
@@ -68,6 +69,7 @@ _RESERVED_FLAGS = frozenset(
         "output-file",
         "timeout",
         "list-server-params",
+        "health",
     )
 )
 
@@ -302,6 +304,26 @@ def fetch_capabilities(server: str, timeout: int) -> dict:
     return capabilities
 
 
+def fetch_health(server: str, timeout: int) -> dict:
+    """Fetch GET {server}/health and reject a non-object document.
+
+    Unlike /capabilities there is no *schema* version to gate on: the health
+    core is uniform by construction (CoreHealthResponse — whose ``version``
+    field is the tts-serve release line, not the client contract), and the
+    point of --health is to report whatever the server actually says.  A
+    non-object body (array, bare string) is the same 'unknown document shape'
+    case check_schema_version() guards against: a clean SpeakError, never an
+    AttributeError from .get().
+    """
+    health = fetch_json(join_url(server, "health"), timeout)
+    if not isinstance(health, dict):
+        raise SpeakError(
+            f"Server returned a non-object health document "
+            f"({type(health).__name__}); aborting."
+        )
+    return health
+
+
 def post_json(url: str, payload: dict, timeout: int) -> object:
     """POST a JSON payload; any failure is a SpeakError (spec: exit 1)."""
     status, body = _http(url, json.dumps(payload).encode("utf-8"), timeout)
@@ -334,6 +356,7 @@ def build_base_parser() -> argparse.ArgumentParser:
             "--persona-dir ./alice --language fr\n"
             "  %(prog)s \"Test\" --server http://10.0.0.5:7500 --ref-audio v.wav --output-file out.wav\n"
             "  %(prog)s --server http://10.0.0.5:7500 --list-server-params\n"
+            "  %(prog)s --server http://10.0.0.5:7500 --health\n"
         ),
     )
     # Optional at the argparse level on purpose: --list-server-params needs
@@ -408,6 +431,13 @@ def build_base_parser() -> argparse.ArgumentParser:
         help="Print the engine's /capabilities summary (metadata and the "
         "flags this script will expose) and exit.  Needs no text or "
         "reference audio; nothing is synthesized.",
+    )
+    parser.add_argument(
+        "--health",
+        action="store_true",
+        help="Query the server's /health endpoint, print its report, and exit.  "
+        "Needs no text or reference audio; nothing is synthesized.  Checked "
+        "before --list-server-params if both are given.",
     )
     return parser
 
@@ -712,6 +742,35 @@ def format_server_params(capabilities: dict) -> str:
     return "\n".join(lines).rstrip()
 
 
+# The frozen /health core (tts_engine_common.CoreHealthResponse), in render
+# order.  Engine servers subclass it and override only serverType/model/device,
+# so anything else in the document is an engine extra, rendered generically
+# after these (the client must not invent fields the server never sent).
+_HEALTH_CORE_FIELDS = ("status", "serverType", "model", "device", "version")
+
+
+def format_health(health: dict) -> str:
+    """Render the --health report: core fields first, engine extras after.
+
+    The core fields print in the frozen CoreHealthResponse order so every
+    server's report reads the same; extras (a future engine subclass of the
+    health core) follow in sorted order, keeping the output deterministic.
+    Absent core fields are skipped rather than shown as 'null': this is the
+    server's own report, rendered as found.
+    """
+
+    def render(value: object) -> str:
+        # Strings verbatim; anything else through json.dumps so a future
+        # engine extra (number, bool, nested object) still renders sanely.
+        return value if isinstance(value, str) else json.dumps(value)
+
+    ordered = [key for key in _HEALTH_CORE_FIELDS if key in health]
+    ordered += sorted(key for key in health if key not in _HEALTH_CORE_FIELDS)
+    lines = ["Server health:"]
+    lines += [f"  {key}: {render(health[key])}" for key in ordered]
+    return "\n".join(lines)
+
+
 def _fail(message: str) -> int:
     print(f"Error: {message}", file=sys.stderr)
     return 1
@@ -741,6 +800,17 @@ def main(argv: list[str] | None = None) -> int:
         parser.error(
             f"server URL must include a scheme, e.g. http://host:port (got {args.server!r})"
         )
+
+    # Probe paths: no text, no reference audio, no synthesis.  --health is
+    # checked first — it is the cheaper probe (no capabilities fetch, no
+    # schema gate) and answers the more fundamental question first.
+    if args.health:
+        try:
+            health = fetch_health(args.server, args.timeout)
+        except SpeakError as exc:
+            return _fail(str(exc))
+        print(format_health(health))
+        return 0
 
     # Discovery only: no text, no reference audio, no synthesis.
     if args.list_server_params:

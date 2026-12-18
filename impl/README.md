@@ -49,6 +49,7 @@ sixteen servers accept the same spellings and fail the same way:
 | `<PREFIX>_PORT` (every server) | a whole number | `export VELVET_VOICE_PORT=8500` |
 | `INDEXTTS_USE_BF16`, `INDEXTTS_USE_QWEN_EMO`, `BREEZEBLUE_FAST_ALL`, `MING3_TTS_TEXT_NORMALIZATION`, `POCKET_TTS_QUANTIZE` | `1`/`0`, `true`/`false`, `yes`/`no`, `on`/`off` — case and padding don't matter | `export POCKET_TTS_QUANTIZE=on` |
 | `LUX_TTS_THREADS` | a whole number (and ≥ 1, which is LuxTTS's own rule) | `export LUX_TTS_THREADS=8` |
+| `LUX_TTS_PROMPT_CACHE_SIZE` | a whole number (and ≥ 0; `0` disables the encoded-prompt cache, LuxTTS's own rule) | `export LUX_TTS_PROMPT_CACHE_SIZE=16` |
 | `VELVET_VOICE_FLOW_GAIN` | a number (finite and positive, which is VelvetVoice's own rule) | `export VELVET_VOICE_FLOW_GAIN=0.9` |
 
 ```
@@ -177,10 +178,16 @@ server's own `GET /capabilities`.
   best-effort: the engine's inference API has no seed parameter.
 
 - **[LuxTTS](server_luxTTS.md)** — 48 kHz.
-  No `reference_text`: the engine transcribes the clip with Whisper on *every*
-  request. Text the tokenizer empties is a `422`, and a clip with nothing
-  transcribable inside its `prompt_duration` window (not its whole length) is a
-  `400`. No language forwarding; `return_smooth` swaps the vocoder head.
+  No `reference_text`: the engine transcribes the clip with Whisper, but the
+  server caches the encoded result per clip (`LUX_TTS_PROMPT_CACHE_SIZE`,
+  default 8), so repeated clips pay the ASR cost only once. Text the tokenizer
+  empties is a `422`, and a clip with nothing transcribable inside its
+  `prompt_duration` window (not its whole length) is a `400`. No language
+  forwarding; `return_smooth` swaps the vocoder head. `tail_padding`
+  (default 0.3 s) adds constant time to the engine's output-length estimate,
+  which is sized from the reference's average speaking rate and leaves
+  one- or two-word sentences too short — they end mid-word; `0` is the
+  engine's own estimate.
 
 - **[VoxCPM](server_voxcpm.md)** — 48 kHz.
   Three modes: voice design, controllable cloning, ultimate cloning. Unlike most
@@ -274,7 +281,10 @@ What is covered:
   request), Pocket TTS (voice-source precedence and the voice-state LRU), and
   VelvetVoice (which of its three voice sources reaches the engine, which
   voice-generator controls get forwarded, which work runs inside the synthesis
-  lock, and staged-file cleanup); real audio generation is still out of scope.
+  lock, and staged-file cleanup), LuxTTS (the encoded-reference prompt cache —
+  what the cache key covers, what a hit skips — and the `tail_padding` speed
+  solve, including the floor it is clamped to); real audio generation is still
+  out of scope.
 - Cross-server contract tests, one file per contract, run against every
   `impl/server_*.py` registered in that file's list (`SERVERS` /
   `SERVER_MODULES`) — a new engine that skips the registration is covered by
@@ -287,10 +297,13 @@ What is covered:
   that file also globs `impl/server_*.py` and fails on an unregistered
   server), and `test_error_contract.py` (docs/01 §3.4.1: every server registers
   the shared redacting 422 handler, so a rejected request never gets its own
-  multi-megabyte reference clip back), and `test_enum_contract.py` (issue #97:
+  multi-megabyte reference clip back), `test_enum_contract.py` (issue #97:
   no two servers may advertise the same enum member *set* in different orders,
   because pydantic's core-schema cache conflates them and `/capabilities` then
-  depends on import order). The device test's grammar cases import
+  depends on import order), and `test_exclusive_bound_contract.py` (issue #95:
+  every bound the document marks `min_exclusive`/`max_exclusive` is posted back
+  and must be rejected as a bound violation *at that field* — matched on `loc`
+  and `type`, so a 422 caused by some other field cannot stand in for it). The device test's grammar cases import
   each server in a **fresh
   subprocess** with the device variable overridden, because the in-process
   suite pins that variable (`tests/_bootstrap.py`) and the grammar runs at

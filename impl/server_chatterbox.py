@@ -277,9 +277,15 @@ class SynthesisRequest(BaseModel):
     )
     temperature: float = Field(
         0.8,
-        ge=0.0,
+        gt=0.0,
         le=2.0,
-        description="Sampling temperature for the T3 language model.",
+        description=(
+            "Sampling temperature for the T3 language model.  Must be "
+            "positive: T3.inference() scales the logits by 1/temperature "
+            "with no guard of its own, so 0 turns every probability into "
+            "NaN and sampling dies mid-generation (500).  This server has "
+            "no greedy switch — send a small positive value instead."
+        ),
     )
     repetition_penalty: float = Field(
         1.2,

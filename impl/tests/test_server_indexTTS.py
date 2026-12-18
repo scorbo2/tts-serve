@@ -229,6 +229,15 @@ def test_synthesize_temperature_above_range_rejected(client):
     assert _post(client, payload).status_code == 422
 
 
+def test_synthesize_temperature_zero_rejected(client):
+    # Issue #95: the engine forwards temperature to Hugging Face
+    # TemperatureLogitsWarper, whose constructor rejects 0 outright
+    # ("has to be a strictly positive float"), surfacing as a 500.
+    payload = _valid_payload()
+    payload["temperature"] = 0
+    assert _post(client, payload).status_code == 422
+
+
 def test_synthesize_top_p_above_range_rejected(client):
     payload = _valid_payload()
     payload["top_p"] = 1.5

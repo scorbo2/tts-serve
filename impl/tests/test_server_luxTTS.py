@@ -2,11 +2,13 @@
 
 These exercise the HTTP surface that does NOT require a loaded model:
 /capabilities (snapshot), /health, the landing page, request-body validation
-(422s), and the reference-audio pre-flight checks (400s).  Synthesis itself
-needs a real model + GPU, so it is intentionally out of scope here.
+(422s), the reference-audio pre-flight checks (400s), the prompt cache
+around the expensive ``encode_prompt()`` call (issue #62), and the
+tail_padding speed solve that keeps short sentences from being clipped
+(issue #63) — all via a recording fake engine.  Synthesis itself needs a
+real model + GPU, so it is intentionally out of scope here.
 """
 
-import types
 from pathlib import Path
 
 import pytest
@@ -296,6 +298,7 @@ class _FakeEngine:
         self.generate_calls = 0
         self.generate_args = None
         self.generate_kwargs = None
+        self.generated_encode_dicts: list[dict] = []
 
     def encode_prompt(self, prompt_audio_path, duration, rms):
         self.encode_calls += 1
@@ -315,6 +318,7 @@ class _FakeEngine:
         self.generate_calls += 1
         self.generate_args = {"text": text, "encode_dict": encode_dict}
         self.generate_kwargs = kwargs
+        self.generated_encode_dicts.append(encode_dict)
         return _FakeWav()
 
 
@@ -322,15 +326,22 @@ class _FakeEngine:
 def fake_engine(monkeypatch):
     """Install a fake loaded runtime; hands back the engine for assertions."""
     engine = _FakeEngine()
+    # The real runtime dataclass, not a stand-in: the server reads
+    # frame_shift_s off it (tail_padding), and the dataclass default is the
+    # same 256/24000 the loaded engine reports.
     monkeypatch.setattr(
         srv,
         "_runtime",
-        types.SimpleNamespace(
+        srv.LuxTTSRuntime(
             model=engine, sample_rate=srv.SAMPLE_RATE, device=srv.DEVICE
         ),
     )
     # numpy/soundfile are stubs on a GPU-free box: skip the WAV encoding.
     monkeypatch.setattr(srv, "numpy_to_wav_bytes", lambda arr, sr: b"RIFFfake")
+    # The module-level prompt cache is shared state: give every test a fresh
+    # one, or a clip encoded by an earlier test turns a later test's expected
+    # cache miss into a hit (and its encode_calls == 1 into a == 0).
+    monkeypatch.setattr(srv, "_prompt_cache", srv.PromptCache(srv.PROMPT_CACHE_SIZE))
     return engine
 
 
@@ -439,6 +450,9 @@ def test_synthesize_generate_speech_receives_every_tuning_parameter_of_the_reque
             "return_smooth": True,
             "prompt_duration": 8.0,
             "prompt_rms": 0.01,
+            # 0 keeps the forwarded speed exactly the requested one; the
+            # padding tests below pin the padded path separately.
+            "tail_padding": 0.0,
         }
     )
 
@@ -461,12 +475,23 @@ def test_synthesize_generate_speech_receives_every_tuning_parameter_of_the_reque
     }
 
 
-def test_synthesize_422_from_the_text_preflight_cleans_up_the_staged_reference_file(
+def test_synthesize_422_from_the_text_preflight_stages_no_reference_file(
     client, fake_engine, monkeypatch
 ):
-    # GIVEN unspeakable text, plus a recorder wrapped around the real cleanup
-    # that runs in synthesize()'s finally block.
+    # GIVEN unspeakable text, plus recorders around the staging and cleanup
+    # calls.  The text pre-flight runs first in the lock (issue #62): a
+    # request that will 422 never reaches the cache, the temp-file staging,
+    # or the ASR pass — so there is nothing to clean up, and nothing
+    # expensive wasted on a doomed request.
     fake_engine.tokenizer.tokens = []
+    staged: list[int] = []
+    real_write = srv.write_temp_audio
+
+    def record_then_write(raw, directory):
+        staged.append(1)
+        return real_write(raw, directory)
+
+    monkeypatch.setattr(srv, "write_temp_audio", record_then_write)
     cleaned: list[str] = []
     real_cleanup = srv.cleanup_temp
 
@@ -478,8 +503,32 @@ def test_synthesize_422_from_the_text_preflight_cleans_up_the_staged_reference_f
 
     response = _post(client, _valid_payload())
 
-    # THEN the mid-request exit does not leak the staged reference clip.
+    # THEN the 422 happens, and neither staging nor cleanup ran at all.
     assert response.status_code == 422
+    assert staged == []
+    assert cleaned == []
+
+
+def test_synthesize_400_from_the_transcription_check_cleans_up_the_staged_reference_file(
+    client, fake_engine, monkeypatch
+):
+    # GIVEN a clip Whisper cannot transcribe (prompt_tokens [[]]) — the 400
+    # path runs *after* staging and encoding, the one mid-request exit where
+    # a temp file actually exists.
+    fake_engine.prompt_tokens = [[]]
+    cleaned: list[str] = []
+    real_cleanup = srv.cleanup_temp
+
+    def record_then_cleanup(path):
+        cleaned.append(str(path))
+        real_cleanup(path)
+
+    monkeypatch.setattr(srv, "cleanup_temp", record_then_cleanup)
+
+    response = _post(client, _valid_payload())
+
+    # THEN the 400 does not leak the staged reference clip.
+    assert response.status_code == 400
     assert len(cleaned) == 1
     assert not Path(cleaned[0]).exists()
 
@@ -591,3 +640,420 @@ def test_synthesize_encode_prompt_returning_a_tuple_is_left_alone(client, fake_e
     assert response.status_code == 200
     assert fake_engine.encode_calls == 1
     assert fake_engine.generate_calls == 1
+
+
+# ---------------------------------------------------------------------------
+# POST /synthesize — the prompt cache (issue #62).
+#
+# encode_prompt() runs Whisper + feature extraction, and sentence-streaming
+# clients resend the same reference clip with every sentence.  These tests
+# pin what the cache may and may not reuse: the key covers exactly the
+# inputs that change the encoding, a hit skips the ASR pass *and* the
+# temp-file write, a 400-ing clip is cached so its verdict stays stable
+# without a re-encode, and seeding happens after the encode-or-hit so a hit
+# and a miss hand generate_speech() the same noise for the same seed.
+# ---------------------------------------------------------------------------
+
+
+def test_prompt_cache_key_covers_every_input_that_changes_the_encoding():
+    clip_a = make_wav_bytes(3.0)
+    clip_b = make_wav_bytes(3.0, freq=220.0)
+    base = srv.PromptCache.key(clip_a, 5.0, 0.001)
+    # GIVEN the same clip and settings,
+    # THEN the key is stable — a hit is possible at all.
+    assert srv.PromptCache.key(clip_a, 5.0, 0.001) == base
+    # WHEN the clip, the conditioning window, or the target RMS differs,
+    # THEN the key differs: process_audio consumes exactly these three, so a
+    # different value is a different prompt and must never be reused.
+    assert srv.PromptCache.key(clip_b, 5.0, 0.001) != base
+    assert srv.PromptCache.key(clip_a, 10.0, 0.001) != base
+    assert srv.PromptCache.key(clip_a, 5.0, 0.01) != base
+
+
+def test_prompt_cache_evicts_the_least_recently_used_entry():
+    cache = srv.PromptCache(2)
+    cache.put("a", {"n": 1})
+    cache.put("b", {"n": 2})
+    # Touching "a" makes "b" the oldest entry, so "c" evicts "b" — not "a".
+    assert cache.get("a") == {"n": 1}
+    cache.put("c", {"n": 3})
+    assert cache.get("b") is None
+    assert cache.get("a") == {"n": 1}
+    assert cache.get("c") == {"n": 3}
+    assert len(cache) == 2
+
+
+def test_prompt_cache_size_zero_disables_caching():
+    cache = srv.PromptCache(0)
+    cache.put("a", {"n": 1})
+    assert cache.get("a") is None
+    assert len(cache) == 0
+
+
+def test_prompt_cache_size_defaults_to_eight():
+    # _bootstrap.py pops the env var, so this is the documented default.
+    assert srv.PROMPT_CACHE_SIZE == 8
+
+
+def test_same_reference_clip_is_encoded_once_across_requests(client, fake_engine):
+    # GIVEN three sentences spoken with the same reference clip (the
+    # sentence-streaming client shape that motivated the cache),
+    payload = _valid_payload()
+    statuses = []
+    for text in ("First sentence.", "Second sentence.", "Third one."):
+        payload["text"] = text
+        statuses.append(_post(client, payload).status_code)
+
+    # THEN every request succeeds ...
+    assert statuses == [200, 200, 200]
+    # ... but the expensive ASR pass ran exactly once ...
+    assert fake_engine.encode_calls == 1
+    # ... and every generation reused that one encoding — the same dict
+    # object, not a re-encode's fresh copy.
+    assert fake_engine.generate_calls == 3
+    first = fake_engine.generated_encode_dicts[0]
+    assert all(d is first for d in fake_engine.generated_encode_dicts)
+
+
+def test_different_reference_clip_is_encoded_again(client, fake_engine):
+    payload = _valid_payload()
+    assert _post(client, payload).status_code == 200
+    payload["audio_base64"] = b64(make_wav_bytes(3.0, freq=220.0))
+    assert _post(client, payload).status_code == 200
+    # Different clip bytes are a different key: the second request misses.
+    assert fake_engine.encode_calls == 2
+    assert fake_engine.generated_encode_dicts[0] is not fake_engine.generated_encode_dicts[1]
+
+
+@pytest.mark.parametrize(
+    ("field", "value"), [("prompt_duration", 10.0), ("prompt_rms", 0.01)]
+)
+def test_changed_conditioning_setting_is_encoded_again(
+    client, fake_engine, field, value
+):
+    # GIVEN a clip already encoded at the default settings,
+    payload = _valid_payload()
+    assert _post(client, payload).status_code == 200
+    # WHEN the same clip arrives with a different prompt_duration or
+    # prompt_rms (both change what the encoding means),
+    payload[field] = value
+    response = _post(client, payload)
+    # THEN it is a miss, and the engine is handed the new value.
+    assert response.status_code == 200
+    assert fake_engine.encode_calls == 2
+    assert fake_engine.encode_args["duration" if field == "prompt_duration" else "rms"] == value
+
+
+def test_cache_hit_writes_no_temp_file(client, fake_engine, monkeypatch):
+    staged: list[int] = []
+    real_write = srv.write_temp_audio
+
+    def record_then_write(raw, directory):
+        staged.append(1)
+        return real_write(raw, directory)
+
+    monkeypatch.setattr(srv, "write_temp_audio", record_then_write)
+    payload = _valid_payload()
+    for _ in range(3):
+        assert _post(client, payload).status_code == 200
+    # One write for the miss; the two hits skipped staging entirely.
+    assert len(staged) == 1
+
+
+def test_cache_disabled_encodes_every_request(client, fake_engine, monkeypatch):
+    monkeypatch.setattr(srv, "_prompt_cache", srv.PromptCache(0))
+    payload = _valid_payload()
+    for _ in range(3):
+        assert _post(client, payload).status_code == 200
+    # LUX_TTS_PROMPT_CACHE_SIZE=0 shape: every request pays the ASR pass.
+    assert fake_engine.encode_calls == 3
+
+
+def test_untranscribable_clip_is_cached_so_the_400_verdict_is_stable(
+    client, fake_engine
+):
+    # GIVEN a clip whose transcript is empty (prompt_tokens [[]]),
+    fake_engine.prompt_tokens = [[]]
+    payload = _valid_payload()
+    # WHEN it is posted twice,
+    first = _post(client, payload)
+    second = _post(client, payload)
+    # THEN both requests 400 with the same verdict ...
+    assert first.status_code == second.status_code == 400
+    # ... but only the first paid for the ASR pass: the cache memoizes
+    # encode_prompt() itself, so a known-bad clip is not re-encoded.
+    assert fake_engine.encode_calls == 1
+
+
+def test_seed_is_applied_after_encoding_so_hits_and_misses_match(
+    client, fake_engine, monkeypatch
+):
+    # GIVEN recorders on the two ordering-sensitive calls,
+    order: list[str] = []
+    real_encode = fake_engine.encode_prompt
+
+    def encode_and_record(*args, **kwargs):
+        order.append("encode")
+        return real_encode(*args, **kwargs)
+
+    monkeypatch.setattr(fake_engine, "encode_prompt", encode_and_record)
+    monkeypatch.setattr(srv, "seed_everything", lambda seed: order.append("seed"))
+    payload = _valid_payload()
+    payload["seed"] = 42
+
+    # WHEN the same request arrives twice — once a miss, once a hit,
+    assert _post(client, payload).status_code == 200
+    assert _post(client, payload).status_code == 200
+
+    # THEN seeding happens after the encode-or-hit, right before generation:
+    # the seed governs only the solver's noise, so both requests produce the
+    # same audio for seed 42 even though the second skipped encoding.
+    assert order == ["encode", "seed", "seed"]
+
+
+# ---------------------------------------------------------------------------
+# POST /synthesize — tail_padding (issue #63): extra time on the engine's
+# length estimate, so one- or two-word sentences are not clipped mid-word.
+#
+# The engine fixes the output length *before* generating it, from the
+# reference clip's average speaking rate times the text's token count (and an
+# internal hard-coded 1.3 speed-up).  The server's fix passes a slightly lower
+# speed that makes the engine's own formula produce tail_padding extra seconds.
+# The formula tests check padded_speed() against a fresh copy of the engine's
+# estimate — never against padded_speed() itself — and the handler tests pin
+# that the solved speed is what reaches generate_speech(), with the counts
+# taken from the engine's own tokenizer and the encoded reference.
+# ---------------------------------------------------------------------------
+
+
+def test_synthesize_tail_padding_below_range_rejected(client):
+    payload = _valid_payload()
+    payload["tail_padding"] = -0.1
+    assert _post(client, payload).status_code == 422
+
+
+def test_synthesize_tail_padding_above_range_rejected(client):
+    payload = _valid_payload()
+    payload["tail_padding"] = 2.5
+    assert _post(client, payload).status_code == 422
+
+
+def _engine_text_frames(prompt_frames, prompt_tokens, text_tokens, passed_speed):
+    """The engine's own length estimate for the text part of its output —
+    zipvoice's ``forward_text_inference_ratio_duration``, including the
+    hard-coded speed factor ``generate()``/``generate_cpu()`` apply before
+    sizing.  A fresh copy of the engine's formula on purpose: padded_speed()
+    is checked against *this*, not against itself."""
+    return (
+        prompt_frames
+        / prompt_tokens
+        * text_tokens
+        / (passed_speed * srv.ENGINE_SPEED_FACTOR)
+    )
+
+
+@pytest.mark.parametrize("text_tokens", [3, 12, 150])
+@pytest.mark.parametrize("speed", [0.8, 1.0, 1.5])
+def test_padded_speed_makes_the_engine_estimate_exactly_the_padding_longer(
+    text_tokens, speed
+):
+    # GIVEN the engine's ratio-duration formula and a padding in feature
+    # frames,
+    prompt_frames, prompt_tokens, pad_frames = 940.0, 110, 28.0
+    # WHEN padded_speed() solves the formula for the speed that adds it,
+    padded = srv.padded_speed(
+        prompt_frames, prompt_tokens, text_tokens, speed, pad_frames
+    )
+    before = _engine_text_frames(prompt_frames, prompt_tokens, text_tokens, speed)
+    after = _engine_text_frames(prompt_frames, prompt_tokens, text_tokens, padded)
+    # THEN the engine's estimate at the returned speed is exactly the old
+    # estimate plus the padding — and the speed really did come down.
+    assert after == pytest.approx(before + pad_frames)
+    assert padded < speed
+
+
+def test_padded_speed_matters_most_for_short_texts():
+    # The same padding is a large share of a one-word sentence and a small
+    # share of a long one, so short texts are slowed down far more — the
+    # property that makes a constant pad beat lowering speed globally.
+    short = srv.padded_speed(940.0, 110, 3, 1.0, 28.0)
+    long = srv.padded_speed(940.0, 110, 150, 1.0, 28.0)
+    assert short < long < 1.0
+    assert long > 0.9
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        (940.0, 110, 12, 1.0, 0.0),  # no padding requested
+        (940.0, 110, 0, 1.0, 28.0),  # empty text tokens
+        (940.0, 0, 12, 1.0, 28.0),  # empty prompt tokens
+        (0.0, 110, 12, 1.0, 28.0),  # empty prompt features
+    ],
+)
+def test_padded_speed_degenerate_inputs_keep_speed(args):
+    assert srv.padded_speed(*args) == args[3]
+
+
+def test_synthesize_default_tail_padding_forwards_a_lowered_speed(
+    client, fake_engine
+):
+    # GIVEN a request with no tail_padding (the 0.3 s default applies) at
+    # speed 1.0, and the fake engine's counts (7 prompt frames, 2 prompt
+    # tokens, 3 text tokens),
+    payload = _valid_payload()
+    payload["speed"] = 1.0
+    # WHEN it is synthesized,
+    response = _post(client, payload)
+    # THEN the engine is asked for the speed that makes its own length
+    # estimate 0.3 s longer — not the requested 1.0.
+    assert response.status_code == 200
+    forwarded = fake_engine.generate_kwargs["speed"]
+    expected = srv.padded_speed(
+        7.0, 2, 3, 1.0, 0.3 / srv.DEFAULT_FRAME_SHIFT_S
+    )
+    assert forwarded == pytest.approx(expected)
+    assert forwarded < 1.0
+
+
+def test_synthesize_zero_tail_padding_forwards_speed_unchanged(client, fake_engine):
+    payload = _valid_payload()
+    payload["speed"] = 1.2
+    payload["tail_padding"] = 0.0
+    assert _post(client, payload).status_code == 200
+    assert fake_engine.generate_kwargs["speed"] == 1.2
+
+
+class _RecordingLogger:
+    """The log lines a request writes, with loguru's ``{}`` formatting applied.
+
+    The suite's loguru stub is a no-op, so a line is otherwise invisible here.
+    Minimal on purpose — test_server_breezeBlue.py carries a fuller copy; if a
+    third server test needs one, it belongs in helpers.py.
+    """
+
+    def __init__(self):
+        self.lines: list[str] = []
+
+    def _record(self, message, args):
+        self.lines.append(message.format(*args))
+
+    def info(self, message, *args, **kwargs):
+        self._record(message, args)
+
+    def warning(self, message, *args, **kwargs):
+        self._record(message, args)
+
+    def lines_containing(self, needle: str) -> list[str]:
+        return [line for line in self.lines if needle in line]
+
+
+@pytest.fixture
+def recording_logger(monkeypatch):
+    recorder = _RecordingLogger()
+    monkeypatch.setattr(srv, "logger", recorder)
+    return recorder
+
+
+def test_synthesize_tail_padding_never_forwards_a_speed_below_the_speed_floor(
+    client, fake_engine, recording_logger
+):
+    # GIVEN the fake engine's counts (7 prompt frames, 2 prompt tokens, 3 text
+    # tokens) at speed 1.0 with the *maximum* tail_padding: the solve wants a
+    # speed far under this server's own floor for `speed`,
+    payload = _valid_payload()
+    payload["speed"] = 1.0
+    payload["tail_padding"] = 2.0
+    unsolvable = srv.padded_speed(7.0, 2, 3, 1.0, 2.0 / srv.DEFAULT_FRAME_SHIFT_S)
+    assert unsolvable < srv.SPEED_MIN  # the case this test exists for
+
+    # WHEN it is synthesized,
+    response = _post(client, payload)
+
+    # THEN the engine is handed the floor, not the solved value — the solve has
+    # no floor of its own, and forwarding 0.04 would be a speed this server's
+    # own /capabilities declares invalid (the field is ge=0.1),
+    assert response.status_code == 200
+    assert fake_engine.generate_kwargs["speed"] == srv.SPEED_MIN
+    # ... and the shortfall is logged rather than swallowed, because the client
+    # gets less padding than it asked for and nothing in the response says so.
+    assert recording_logger.lines_containing("below the speed floor")
+
+
+def test_synthesize_tail_padding_within_the_floor_is_not_clamped(
+    client, fake_engine, recording_logger
+):
+    # GIVEN the default 0.3 s pad, which the same counts solve to a legal speed,
+    payload = _valid_payload()
+    payload["speed"] = 1.0
+    # WHEN it is synthesized,
+    response = _post(client, payload)
+
+    # THEN the floor does not interfere and nothing is logged about it:
+    assert response.status_code == 200
+    assert fake_engine.generate_kwargs["speed"] == pytest.approx(
+        srv.padded_speed(7.0, 2, 3, 1.0, 0.3 / srv.DEFAULT_FRAME_SHIFT_S)
+    )
+    assert not recording_logger.lines_containing("below the speed floor")
+
+
+def test_synthesize_tokenizes_the_text_once_per_request(client, fake_engine):
+    # GIVEN a request whose tail_padding solve needs the text's token count,
+    payload = _valid_payload()
+    payload["tail_padding"] = 0.5
+    # WHEN it is synthesized,
+    assert _post(client, payload).status_code == 200
+
+    # THEN the engine's tokenizer ran exactly once: the speakability pre-flight
+    # already counted the text, and its stateful inflect normalizer is not run a
+    # second time for the padding solve (which would also let the two counts
+    # drift apart).
+    assert len(fake_engine.tokenizer.calls) == 1
+    # ... and the solve still used that count.
+    assert fake_engine.generate_kwargs["speed"] < 1.0
+
+
+def test_synthesize_tail_padding_skipped_when_the_tokenizer_fails(
+    client, fake_engine
+):
+    # GIVEN a tokenizer that raises — the pre-flight fails open and can establish
+    # no token count at all,
+    def explode(texts):
+        raise RuntimeError("inflect blew up")
+
+    fake_engine.tokenizer.texts_to_token_ids = explode
+    payload = _valid_payload()
+    payload["speed"] = 0.9
+    payload["tail_padding"] = 2.0
+
+    # WHEN the request is synthesized,
+    response = _post(client, payload)
+
+    # THEN the requested speed passes through unchanged: with no token count
+    # there is nothing to solve for, and a padding knob must not invent a 500.
+    assert response.status_code == 200
+    assert fake_engine.generate_kwargs["speed"] == 0.9
+
+
+def test_synthesize_tail_padding_fails_open_on_an_unexpected_encode_shape(
+    client, fake_engine
+):
+    # GIVEN an encode dict whose prompt_tokens are not subscriptable — a
+    # shape the engine has never produced (the pre-flight tests above pin
+    # the same shape staying a 200),
+    class _TensorLike:
+        def __iter__(self):
+            raise RuntimeError("Boolean value of Tensor is ambiguous")
+
+    fake_engine.prompt_tokens = _TensorLike()
+    payload = _valid_payload()
+    payload["speed"] = 0.9
+
+    # WHEN the request is synthesized,
+    response = _post(client, payload)
+
+    # THEN the padding computation fails open to the requested speed rather
+    # than 500-ing a valid request — a server-side workaround must not
+    # become the new failure mode.
+    assert response.status_code == 200
+    assert fake_engine.generate_kwargs["speed"] == 0.9

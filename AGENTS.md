@@ -225,8 +225,9 @@ covered by none of the contract tests:
 - `SERVERS` in `impl/tests/test_language_contract.py`; `SERVER_MODULES` in
   `test_versioning_contract.py`, `test_device_contract.py`,
   `test_error_contract.py`, `test_audio_contract.py`,
-  `test_request_id_contract.py`, `test_enum_contract.py`
-- All seven carry `test_registeredServersCoverEveryImplServerScript`, backed by
+  `test_request_id_contract.py`, `test_enum_contract.py`,
+  `test_exclusive_bound_contract.py`
+- All eight carry `test_registeredServersCoverEveryImplServerScript`, backed by
   `assertRegistryCoversEveryServerScript()` in `impl/tests/helpers.py` — a
   missed registration fails loudly in the file that has it.
 - `test_constant_contract.py`, `test_payload_cap_contract.py` and

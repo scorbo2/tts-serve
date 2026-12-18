@@ -12,7 +12,13 @@ from typing import Literal
 import pytest
 from pydantic import BaseModel, Field
 
-from tts_engine_common import SCHEMA_VERSION, DerivationError, ParamSpec, build_capabilities
+from tts_engine_common import (
+    SCHEMA_VERSION,
+    DerivationError,
+    ParamSpec,
+    build_capabilities,
+    spec_from_schema,
+)
 
 METADATA = dict(
     engine="test-engine",
@@ -93,6 +99,69 @@ class TestNumberFields:
         assert spec.default is None
         assert spec.min == 0.0
         assert spec.max == 1.0
+
+    def test_derive_float_withExclusiveLowerBound_minCarriedWithMinExclusive(self) -> None:
+        # GIVEN a float field bounded with gt= (issue #95: the engine divides
+        # its logits by temperature, so 0 is a value it cannot accept):
+        class Request(BaseModel):
+            temperature: float = Field(0.8, gt=0.0, le=2.0)
+
+        # WHEN derived:
+        doc = build_capabilities(Request, **METADATA)
+        spec = _spec(doc, "temperature")
+
+        # THEN the bound value survives AND reports itself as exclusive, so a
+        # client cannot render 0.0 as a selectable value the server 422s:
+        assert spec.min == 0.0
+        assert spec.min_exclusive is True
+        # The inclusive upper bound is unaffected:
+        assert spec.max == 2.0
+        assert spec.max_exclusive is False
+
+    def test_derive_float_withInclusiveLowerBound_minExclusiveStaysFalse(self) -> None:
+        # GIVEN a float field bounded with ge= (the common case):
+        class Request(BaseModel):
+            top_p: float = Field(1.0, ge=0.0, le=1.0)
+
+        # WHEN derived:
+        doc = build_capabilities(Request, **METADATA)
+        spec = _spec(doc, "top_p")
+
+        # THEN both flags stay false, so nothing changes for existing clients:
+        assert spec.min == 0.0
+        assert spec.min_exclusive is False
+        assert spec.max == 1.0
+        assert spec.max_exclusive is False
+
+    def test_derive_int_withExclusiveUpperBound_maxCarriedWithMaxExclusive(self) -> None:
+        # GIVEN an int field with both bounds exclusive (gt=/lt=):
+        class Request(BaseModel):
+            top_k: int = Field(50, gt=0, lt=4096)
+
+        # WHEN derived:
+        doc = build_capabilities(Request, **METADATA)
+        spec = _spec(doc, "top_k")
+
+        # THEN each side reports its own exclusivity independently:
+        assert spec.min == 0.0
+        assert spec.min_exclusive is True
+        assert spec.max == 4096.0
+        assert spec.max_exclusive is True
+
+    def test_derive_intOptional_withExclusiveLowerBound_exclusivitySurvivesTheUnion(self) -> None:
+        # GIVEN an optional int field: its bounds live on the non-null anyOf
+        # branch, which is where _pick_type_branch sends the derivation.
+        class Request(BaseModel):
+            top_k: int | None = Field(None, gt=0)
+
+        # WHEN derived:
+        doc = build_capabilities(Request, **METADATA)
+        spec = _spec(doc, "top_k")
+
+        # THEN the exclusivity is read off that branch rather than lost with it:
+        assert spec.type == "integer"
+        assert spec.min == 0.0
+        assert spec.min_exclusive is True
 
 
 class TestStringFields:
@@ -482,3 +551,88 @@ class TestItemLabels:
 
         # THEN the field defaults to null (engine provides no labels):
         assert spec.item_labels is None
+
+
+class TestExclusiveBounds:
+    """An exclusivity flag is meaningless without the bound it describes.
+
+    ``min_exclusive=True`` with ``min=None`` would publish "there is a lower
+    bound, and it is not itself allowed" for a field with no lower bound at
+    all. The derivation cannot produce that pair, so only the override map
+    can — and it must fail at import time, not when a client renders it.
+    """
+
+    def test_min_exclusive_withoutMin_rejected(self) -> None:
+        # GIVEN a numeric spec that flags exclusivity but declares no bound:
+        # WHEN constructed,
+        # THEN it is refused naming the offending flag:
+        with pytest.raises(ValueError, match="min_exclusive for 'temperature'"):
+            ParamSpec(name="temperature", type="number", min_exclusive=True)
+
+    def test_max_exclusive_withoutMax_rejected(self) -> None:
+        # GIVEN the same shape on the upper bound:
+        with pytest.raises(ValueError, match="max_exclusive for 'temperature'"):
+            ParamSpec(name="temperature", type="number", max_exclusive=True)
+
+    def test_bothFlagsWithoutBounds_rejectedNamingBoth(self) -> None:
+        # GIVEN both flags set against two null bounds:
+        # THEN one error names both, rather than making the caller fix them one at a time:
+        with pytest.raises(ValueError, match="min_exclusive, max_exclusive"):
+            ParamSpec(name="temperature", type="number", min_exclusive=True, max_exclusive=True)
+
+    def test_min_exclusive_withMin_isAccepted(self) -> None:
+        # GIVEN the pair the derivation actually emits (issue #95's temperature):
+        spec = ParamSpec(name="temperature", type="number", min=0.0, min_exclusive=True)
+
+        # THEN it survives intact:
+        assert spec.min == 0.0
+        assert spec.min_exclusive is True
+        assert spec.max_exclusive is False
+
+    def test_exclusiveFlags_viaOverrideMap_rejected(self) -> None:
+        # GIVEN a server whose override map tries to flag exclusivity on a field
+        # with no bound (the only reachable route to the invalid pair):
+        class Request(BaseModel):
+            exaggeration: float = 0.5
+
+        # WHEN derived,
+        # THEN the override is rejected at import time, not silently published:
+        with pytest.raises(ValueError, match="Invalid capabilities override"):
+            build_capabilities(Request, **METADATA, overrides={"exaggeration": {"min_exclusive": True}})
+
+    def test_bothBoundKeysNumeric_refusedRatherThanResolvedToTheInclusiveOne(self) -> None:
+        # GIVEN a schema carrying both spellings of the same lower bound. Pydantic
+        # never emits this (gt= renders exclusiveMinimum alone, and a draft-04
+        # boolean exclusiveMinimum is not a number), so it can only arrive from a
+        # hand-written or future schema -- which is exactly when guessing is wrong.
+        schema = {
+            "type": "number",
+            "minimum": 0.0,
+            "exclusiveMinimum": 0.0,
+            "default": 0.8,
+        }
+
+        # WHEN derived,
+        # THEN it is refused at import time, naming the field and both keys,
+        # rather than silently publishing min: 0.0 as inclusive -- the one answer
+        # that would re-create the issue #95 lie the flag exists to prevent.
+        with pytest.raises(
+            DerivationError, match=r"Field 'temperature' carries both minimum and exclusiveMinimum"
+        ):
+            spec_from_schema("temperature", schema)
+
+    def test_exclusiveFlags_surviveAnOverride_onABoundedField(self) -> None:
+        # GIVEN a derived exclusive bound that an override merely re-states:
+        class Request(BaseModel):
+            temperature: float = Field(0.8, gt=0.0, le=2.0)
+
+        # WHEN the override adds UI sugar without touching the bound:
+        doc = build_capabilities(
+            Request, **METADATA, overrides={"temperature": {"step": 0.05, "min_exclusive": True}}
+        )
+        spec = _spec(doc, "temperature")
+
+        # THEN the flag and the bound both survive the merge:
+        assert spec.min == 0.0
+        assert spec.min_exclusive is True
+        assert spec.step == 0.05

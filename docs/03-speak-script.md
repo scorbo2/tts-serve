@@ -85,6 +85,15 @@ The new script's only known-in-advance parameters (`parse_known_args()`):
   for the engine's parameters, with defaults, choices, and ranges), and exit
   0. Needs no `text` and no reference audio; nothing is synthesized. The
   reserved-name and file-driven conventions above are reflected in the output.
+- `--health` (optional flag): fetch `/health`, print a formatted report (the
+  frozen core fields — status, serverType, model, device, version — plus any
+  engine extras), and exit 0. Needs no `text` and no reference audio; nothing
+  is synthesized. Unlike `/capabilities`, the health document carries no
+  schema version to gate on — the point of the flag is to report what the
+  server actually says, so a monitoring client can treat exit 0 as "up" and
+  exit 1 as "down" (unreachable server, non-2xx status, invalid or non-object
+  JSON). If both `--health` and `--list-server-params` are given, `--health`
+  runs first (the cheaper probe: no capabilities fetch).
 
 These should be parsed first to ensure that they are present. Additional arguments should **not**
 be parsed at this time, because the script does not yet know if they are valid.
