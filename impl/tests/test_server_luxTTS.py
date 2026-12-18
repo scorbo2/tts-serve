@@ -924,6 +924,117 @@ def test_synthesize_zero_tail_padding_forwards_speed_unchanged(client, fake_engi
     assert fake_engine.generate_kwargs["speed"] == 1.2
 
 
+class _RecordingLogger:
+    """The log lines a request writes, with loguru's ``{}`` formatting applied.
+
+    The suite's loguru stub is a no-op, so a line is otherwise invisible here.
+    Minimal on purpose — test_server_breezeBlue.py carries a fuller copy; if a
+    third server test needs one, it belongs in helpers.py.
+    """
+
+    def __init__(self):
+        self.lines: list[str] = []
+
+    def _record(self, message, args):
+        self.lines.append(message.format(*args))
+
+    def info(self, message, *args, **kwargs):
+        self._record(message, args)
+
+    def warning(self, message, *args, **kwargs):
+        self._record(message, args)
+
+    def lines_containing(self, needle: str) -> list[str]:
+        return [line for line in self.lines if needle in line]
+
+
+@pytest.fixture
+def recording_logger(monkeypatch):
+    recorder = _RecordingLogger()
+    monkeypatch.setattr(srv, "logger", recorder)
+    return recorder
+
+
+def test_synthesize_tail_padding_never_forwards_a_speed_below_the_speed_floor(
+    client, fake_engine, recording_logger
+):
+    # GIVEN the fake engine's counts (7 prompt frames, 2 prompt tokens, 3 text
+    # tokens) at speed 1.0 with the *maximum* tail_padding: the solve wants a
+    # speed far under this server's own floor for `speed`,
+    payload = _valid_payload()
+    payload["speed"] = 1.0
+    payload["tail_padding"] = 2.0
+    unsolvable = srv.padded_speed(7.0, 2, 3, 1.0, 2.0 / srv.DEFAULT_FRAME_SHIFT_S)
+    assert unsolvable < srv.SPEED_MIN  # the case this test exists for
+
+    # WHEN it is synthesized,
+    response = _post(client, payload)
+
+    # THEN the engine is handed the floor, not the solved value — the solve has
+    # no floor of its own, and forwarding 0.04 would be a speed this server's
+    # own /capabilities declares invalid (the field is ge=0.1),
+    assert response.status_code == 200
+    assert fake_engine.generate_kwargs["speed"] == srv.SPEED_MIN
+    # ... and the shortfall is logged rather than swallowed, because the client
+    # gets less padding than it asked for and nothing in the response says so.
+    assert recording_logger.lines_containing("below the speed floor")
+
+
+def test_synthesize_tail_padding_within_the_floor_is_not_clamped(
+    client, fake_engine, recording_logger
+):
+    # GIVEN the default 0.3 s pad, which the same counts solve to a legal speed,
+    payload = _valid_payload()
+    payload["speed"] = 1.0
+    # WHEN it is synthesized,
+    response = _post(client, payload)
+
+    # THEN the floor does not interfere and nothing is logged about it:
+    assert response.status_code == 200
+    assert fake_engine.generate_kwargs["speed"] == pytest.approx(
+        srv.padded_speed(7.0, 2, 3, 1.0, 0.3 / srv.DEFAULT_FRAME_SHIFT_S)
+    )
+    assert not recording_logger.lines_containing("below the speed floor")
+
+
+def test_synthesize_tokenizes_the_text_once_per_request(client, fake_engine):
+    # GIVEN a request whose tail_padding solve needs the text's token count,
+    payload = _valid_payload()
+    payload["tail_padding"] = 0.5
+    # WHEN it is synthesized,
+    assert _post(client, payload).status_code == 200
+
+    # THEN the engine's tokenizer ran exactly once: the speakability pre-flight
+    # already counted the text, and its stateful inflect normalizer is not run a
+    # second time for the padding solve (which would also let the two counts
+    # drift apart).
+    assert len(fake_engine.tokenizer.calls) == 1
+    # ... and the solve still used that count.
+    assert fake_engine.generate_kwargs["speed"] < 1.0
+
+
+def test_synthesize_tail_padding_skipped_when_the_tokenizer_fails(
+    client, fake_engine
+):
+    # GIVEN a tokenizer that raises — the pre-flight fails open and can establish
+    # no token count at all,
+    def explode(texts):
+        raise RuntimeError("inflect blew up")
+
+    fake_engine.tokenizer.texts_to_token_ids = explode
+    payload = _valid_payload()
+    payload["speed"] = 0.9
+    payload["tail_padding"] = 2.0
+
+    # WHEN the request is synthesized,
+    response = _post(client, payload)
+
+    # THEN the requested speed passes through unchanged: with no token count
+    # there is nothing to solve for, and a padding knob must not invent a 500.
+    assert response.status_code == 200
+    assert fake_engine.generate_kwargs["speed"] == 0.9
+
+
 def test_synthesize_tail_padding_fails_open_on_an_unexpected_encode_shape(
     client, fake_engine
 ):

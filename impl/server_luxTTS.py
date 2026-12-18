@@ -61,7 +61,11 @@ ends mid-word ("Indeed." came out at 0.32 s).  The server adds a constant
 `speed` — the engine's own length formula, solved for the speed that yields
 the padded length — so no engine internals are patched and it works the same
 on every device.  0 reproduces the engine's behaviour exactly; the default
-0.3 s fixes short sentences and adds only a short pause to long ones.
+0.3 s fixes short sentences and adds only a short pause to long ones.  The
+solve is floored at the `speed` field's own minimum (0.1), so a request whose
+padding cannot be delivered at any legal speed gets as much of it as that
+floor allows — and a log line saying so — rather than a speed the server's own
+capabilities document declares invalid.
 
 Model weights are downloaded from HuggingFace (YatharthS/LuxTTS) on first
 start.  Set HF_TOKEN in the environment if your checkpoint needs it.
@@ -246,9 +250,16 @@ MIN_PROMPT_DURATION_S = 3.0
 ENGINE_SPEED_FACTOR = 1.3
 
 # Seconds per engine feature frame (24 kHz features, hop 256).  The loaded
-# engine reports its own value (feature_extractor.frame_shift); this is the
-# fallback if a future engine version stops exposing it.
+# engine reports its own value (feature_extractor.frame_shift, itself
+# hop_length / sampling_rate — seconds, not samples); this is the fallback if a
+# future engine version stops exposing it.
 DEFAULT_FRAME_SHIFT_S = 256 / 24000
+
+# Floor for the `speed` request field (see below).  Also the floor for the
+# speed tail_padding's solve hands the engine: the solve is unbounded downward,
+# so without it a one-word sentence at a large tail_padding would forward a
+# speed this server's own API declares invalid.
+SPEED_MIN = 0.1
 
 # Sanity valve for the request payload: the fleet's MAX_AUDIO_B64_CHARS (10M
 # base64 chars) decodes to ~7.5 MB, which is ~78 s of 48 kHz 16-bit mono (96
@@ -342,9 +353,13 @@ class SynthesisRequest(BaseModel):
     )
     speed: float = Field(
         1.0,
-        ge=0.1,
+        ge=SPEED_MIN,
         le=3.0,
-        description="Speaking-speed control (1.0 = natural; lower = slower).",
+        description=(
+            "Speaking-speed control (1.0 = natural; lower = slower).  "
+            "tail_padding lowers the speed actually sent to the engine, but "
+            "never below this floor."
+        ),
     )
     return_smooth: bool = Field(
         False,
@@ -382,7 +397,10 @@ class SynthesisRequest(BaseModel):
             "length.  The engine sizes speech from the reference's average "
             "speaking rate, which leaves very short sentences too little time "
             "so they end mid-word (issue #63).  0 = the engine's own "
-            "estimate."
+            "estimate.  Capped at 2 s because the padding is bought by lowering "
+            "the speed actually sent to the engine: past that a one-word "
+            "sentence would need a speed below this field's own floor, and the "
+            "server delivers as much padding as that floor allows instead."
         ),
     )
 
@@ -469,6 +487,9 @@ CAPABILITIES = build_capabilities(
         "speed": {"step": 0.05},
         "prompt_duration": {"step": 1},
         "prompt_rms": {"step": 0.001, "advanced": True},
+        # Not `advanced`, unlike its neighbours above: it works around an engine
+        # bug, but 0.3 s is the *recommended* setting now, so it belongs where a
+        # client's default rendering can see it.  0 restores engine behaviour.
         "tail_padding": {"step": 0.05},
     },
 )
@@ -614,8 +635,17 @@ def _get_runtime() -> LuxTTSRuntime:
             model=model,
             sample_rate=SAMPLE_RATE,
             device=str(model.device),
+            # Guarded at both levels on purpose: an engine version that stops
+            # exposing `frame_shift` might as easily stop hanging the feature
+            # extractor off the model, and a bare `model.feature_extractor`
+            # would turn that into an AttributeError inside the load path — a
+            # server that will not start, which is the opposite of a fallback.
             frame_shift_s=float(
-                getattr(model.feature_extractor, "frame_shift", DEFAULT_FRAME_SHIFT_S)
+                getattr(
+                    getattr(model, "feature_extractor", None),
+                    "frame_shift",
+                    DEFAULT_FRAME_SHIFT_S,
+                )
             ),
         )
         logger.info(
@@ -747,7 +777,7 @@ def synthesize(req: SynthesisRequest) -> SynthesisResponse:
             # through a shared, stateful inflect engine.  First in the lock,
             # before the cache lookup: an unspeakable text rejects without
             # staging or encoding anything.
-            _check_text_is_speakable(fid, runtime, req.text)
+            text_tokens = _check_text_is_speakable(fid, runtime, req.text)
             encoded_prompt = _prompt_cache.get(cache_key)
             if encoded_prompt is None:
                 prompt_audio_path = write_temp_audio(raw_audio, _TEMP_AUDIO_DIR)
@@ -784,8 +814,12 @@ def synthesize(req: SynthesisRequest) -> SynthesisResponse:
             )
             # tail_padding: the speed handed to the engine is solved so its
             # own length formula produces tail_padding extra seconds (issue
-            # #63); with padding 0 it is the requested speed unchanged.
-            speed = _speed_with_tail_padding(fid, runtime, req, encoded_prompt)
+            # #63); with padding 0 it is the requested speed unchanged.  The
+            # token count comes from the pre-flight above rather than a second
+            # trip through the same stateful tokenizer.
+            speed = _speed_with_tail_padding(
+                fid, runtime, req, encoded_prompt, text_tokens
+            )
             # The engine's `language` value is not forwarded: it has no
             # language parameter (docs/02 no-support case).
             wav = runtime.model.generate_speech(
@@ -883,7 +917,11 @@ def padded_speed(
 
 
 def _speed_with_tail_padding(
-    fid: str, runtime: LuxTTSRuntime, req: SynthesisRequest, encoded_prompt: dict
+    fid: str,
+    runtime: LuxTTSRuntime,
+    req: SynthesisRequest,
+    encoded_prompt: dict,
+    text_tokens: int | None,
 ) -> float:
     """The ``speed`` to hand ``generate_speech()`` for this request.
 
@@ -894,25 +932,34 @@ def _speed_with_tail_padding(
     are noticeably affected (a constant pad is a large share of a one-word
     sentence and a small share of a long one).
 
-    Token counts come from the encoded reference and the engine's own
-    tokenizer, counted exactly the way ``generate()`` will count them — so
-    this runs under ``_synthesis_lock`` like the pre-flights (the tokenizer
-    normalizes text through a shared, stateful ``inflect`` engine).
+    ``text_tokens`` is the count the speakability pre-flight already took from
+    the engine's tokenizer — the same call ``generate()`` makes, so the counts
+    agree by construction and the stateful ``inflect`` normalizer is not run
+    twice per request.  ``None`` means that pre-flight could not tokenize at
+    all.
+
+    Never below ``SPEED_MIN``, which is also the floor of the ``speed`` field:
+    the solve has no floor of its own, and one word at a 2 s pad solves to a
+    third of it.  Delivering less padding than was asked for is the smaller
+    surprise — the alternative is forwarding a speed this server's own
+    capabilities document declares invalid, silently.
 
     Fails open like the pre-flight checks: an encode dict of a shape this
-    server did not anticipate, or a tokenizer that raises, falls back to
-    ``req.speed`` — a padding computation must never turn a valid request
-    into a new 500 (the same rule the pre-flight docstrings pin).
+    server did not anticipate falls back to ``req.speed`` — a padding
+    computation must never turn a valid request into a new 500 (the same rule
+    the pre-flight docstrings pin).
     """
     if req.tail_padding <= 0:
         return req.speed
+    if not text_tokens:
+        # The pre-flight 422s a text that genuinely tokenizes to nothing, so
+        # this is the "the tokenizer raised" path: pad nothing rather than guess.
+        return req.speed
     try:
-        return padded_speed(
+        solved = padded_speed(
             prompt_frames=float(encoded_prompt["prompt_features_lens"][0]),
             prompt_tokens=len(encoded_prompt["prompt_tokens"][0]),
-            text_tokens=len(
-                runtime.model.tokenizer.texts_to_token_ids([req.text])[0]
-            ),
+            text_tokens=text_tokens,
             speed=req.speed,
             pad_frames=req.tail_padding / runtime.frame_shift_s,
         )
@@ -925,10 +972,28 @@ def _speed_with_tail_padding(
             req.speed,
         )
         return req.speed
+    if solved < SPEED_MIN:
+        logger.info(
+            "[{}] tail_padding={:.2f}s needs speed {:.3f} to deliver, below the "
+            "speed floor of {:.1f}; padding only as far as the floor allows",
+            fid,
+            req.tail_padding,
+            solved,
+            SPEED_MIN,
+        )
+        return SPEED_MIN
+    return solved
 
 
-def _check_text_is_speakable(fid: str, runtime: LuxTTSRuntime, text: str) -> None:
+def _check_text_is_speakable(
+    fid: str, runtime: LuxTTSRuntime, text: str
+) -> int | None:
     """Reject text the engine's own tokenizer turns into nothing.
+
+    Returns the token count (so the ``tail_padding`` solve can reuse it
+    instead of tokenizing the same string a second time through the same
+    stateful normalizer), or ``None`` when the tokenizer raised and no count
+    could be established.
 
     ``EmiliaTokenizer.get_segment`` (``zipvoice/tokenizer/tokenizer.py``)
     classifies every character as Chinese (U+4E00–U+9FA5), "en" (ASCII
@@ -975,10 +1040,10 @@ def _check_text_is_speakable(fid: str, runtime: LuxTTSRuntime, text: str) -> Non
             fid,
             exc,
         )
-        return
+        return None
 
     if token_count:
-        return
+        return token_count
 
     logger.warning(
         "[{}] Text tokenizes to nothing (text_len={}, tokens=0): {!r}",

@@ -12,7 +12,13 @@ from typing import Literal
 import pytest
 from pydantic import BaseModel, Field
 
-from tts_engine_common import SCHEMA_VERSION, DerivationError, ParamSpec, build_capabilities
+from tts_engine_common import (
+    SCHEMA_VERSION,
+    DerivationError,
+    ParamSpec,
+    build_capabilities,
+    spec_from_schema,
+)
 
 METADATA = dict(
     engine="test-engine",
@@ -593,6 +599,27 @@ class TestExclusiveBounds:
         # THEN the override is rejected at import time, not silently published:
         with pytest.raises(ValueError, match="Invalid capabilities override"):
             build_capabilities(Request, **METADATA, overrides={"exaggeration": {"min_exclusive": True}})
+
+    def test_bothBoundKeysNumeric_refusedRatherThanResolvedToTheInclusiveOne(self) -> None:
+        # GIVEN a schema carrying both spellings of the same lower bound. Pydantic
+        # never emits this (gt= renders exclusiveMinimum alone, and a draft-04
+        # boolean exclusiveMinimum is not a number), so it can only arrive from a
+        # hand-written or future schema -- which is exactly when guessing is wrong.
+        schema = {
+            "type": "number",
+            "minimum": 0.0,
+            "exclusiveMinimum": 0.0,
+            "default": 0.8,
+        }
+
+        # WHEN derived,
+        # THEN it is refused at import time, naming the field and both keys,
+        # rather than silently publishing min: 0.0 as inclusive -- the one answer
+        # that would re-create the issue #95 lie the flag exists to prevent.
+        with pytest.raises(
+            DerivationError, match=r"Field 'temperature' carries both minimum and exclusiveMinimum"
+        ):
+            spec_from_schema("temperature", schema)
 
     def test_exclusiveFlags_surviveAnOverride_onABoundedField(self) -> None:
         # GIVEN a derived exclusive bound that an override merely re-states:

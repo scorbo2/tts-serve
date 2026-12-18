@@ -51,7 +51,7 @@ def _pick_type_branch(schema: dict[str, Any]) -> dict[str, Any]:
 
 
 def _numeric_bound(
-    branch: dict[str, Any], inclusive_key: str, exclusive_key: str
+    name: str, branch: dict[str, Any], inclusive_key: str, exclusive_key: str
 ) -> tuple[float | None, bool]:
     """Resolve one bound to ``(value, is_exclusive)``.
 
@@ -61,13 +61,29 @@ def _numeric_bound(
     made a ``gt=0.0`` field advertise ``min: 0.0``, so a client rendering a
     spinner from the document could offer the exact value the server rejects
     (issue #95). The flag is what keeps the document telling the truth.
+
+    Both keys numeric at once is refused rather than resolved: no pydantic emits
+    that (a draft-04 boolean ``exclusiveMinimum`` is not a number either), so it
+    can only arrive from a hand-written or future schema — and answering it by
+    preferring the inclusive key would silently republish the exact lie the flag
+    exists to prevent.
     """
+    found: list[tuple[str, float, bool]] = []
     for key, is_exclusive in ((inclusive_key, False), (exclusive_key, True)):
         value = branch.get(key)
         # bool is an int subclass in Python; JSON schema booleans are not numbers.
         if isinstance(value, (int, float)) and not isinstance(value, bool):
-            return float(value), is_exclusive
-    return None, False
+            found.append((key, float(value), is_exclusive))
+    if len(found) > 1:
+        raise DerivationError(
+            f"Field {name!r} carries both {found[0][0]} and {found[1][0]} as "
+            "numeric bounds; expected one or the other. Refusing to guess which "
+            "one makes the bound exclusive."
+        )
+    if not found:
+        return None, False
+    _, value, is_exclusive = found[0]
+    return value, is_exclusive
 
 
 def _enum_values(branch: dict[str, Any]) -> list[str] | None:
@@ -120,8 +136,8 @@ def spec_from_schema(name: str, schema: dict[str, Any]) -> ParamSpec:
         min_items = None
         max_items = None
 
-    min_value, min_exclusive = _numeric_bound(branch, "minimum", "exclusiveMinimum")
-    max_value, max_exclusive = _numeric_bound(branch, "maximum", "exclusiveMaximum")
+    min_value, min_exclusive = _numeric_bound(name, branch, "minimum", "exclusiveMinimum")
+    max_value, max_exclusive = _numeric_bound(name, branch, "maximum", "exclusiveMaximum")
 
     return ParamSpec(
         name=name,

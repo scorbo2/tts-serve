@@ -307,12 +307,13 @@ def fetch_capabilities(server: str, timeout: int) -> dict:
 def fetch_health(server: str, timeout: int) -> dict:
     """Fetch GET {server}/health and reject a non-object document.
 
-    Unlike /capabilities there is no schema version to gate on: the health
-    core is uniform by construction (CoreHealthResponse) but carries no
-    version field of its own, and the point of --health is to report whatever
-    the server actually says.  A non-object body (array, bare string) is the
-    same 'unknown document shape' case check_schema_version() guards against:
-    a clean SpeakError, never an AttributeError from .get().
+    Unlike /capabilities there is no *schema* version to gate on: the health
+    core is uniform by construction (CoreHealthResponse — whose ``version``
+    field is the tts-serve release line, not the client contract), and the
+    point of --health is to report whatever the server actually says.  A
+    non-object body (array, bare string) is the same 'unknown document shape'
+    case check_schema_version() guards against: a clean SpeakError, never an
+    AttributeError from .get().
     """
     health = fetch_json(join_url(server, "health"), timeout)
     if not isinstance(health, dict):

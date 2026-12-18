@@ -281,7 +281,10 @@ What is covered:
   request), Pocket TTS (voice-source precedence and the voice-state LRU), and
   VelvetVoice (which of its three voice sources reaches the engine, which
   voice-generator controls get forwarded, which work runs inside the synthesis
-  lock, and staged-file cleanup); real audio generation is still out of scope.
+  lock, and staged-file cleanup), LuxTTS (the encoded-reference prompt cache —
+  what the cache key covers, what a hit skips — and the `tail_padding` speed
+  solve, including the floor it is clamped to); real audio generation is still
+  out of scope.
 - Cross-server contract tests, one file per contract, run against every
   `impl/server_*.py` registered in that file's list (`SERVERS` /
   `SERVER_MODULES`) — a new engine that skips the registration is covered by
@@ -294,10 +297,13 @@ What is covered:
   that file also globs `impl/server_*.py` and fails on an unregistered
   server), and `test_error_contract.py` (docs/01 §3.4.1: every server registers
   the shared redacting 422 handler, so a rejected request never gets its own
-  multi-megabyte reference clip back), and `test_enum_contract.py` (issue #97:
+  multi-megabyte reference clip back), `test_enum_contract.py` (issue #97:
   no two servers may advertise the same enum member *set* in different orders,
   because pydantic's core-schema cache conflates them and `/capabilities` then
-  depends on import order). The device test's grammar cases import
+  depends on import order), and `test_exclusive_bound_contract.py` (issue #95:
+  every bound the document marks `min_exclusive`/`max_exclusive` is posted back
+  and must be rejected as a bound violation *at that field* — matched on `loc`
+  and `type`, so a 422 caused by some other field cannot stand in for it). The device test's grammar cases import
   each server in a **fresh
   subprocess** with the device variable overridden, because the in-process
   suite pins that variable (`tests/_bootstrap.py`) and the grammar runs at

@@ -312,8 +312,10 @@ Notes:
   rendering (select / spinner / checkbox / text) straight from the document.
 - `enum` values are always strings (numeric literals are coerced for
   rendering).
-- `min`/`max` are always numeric or null (inclusive bounds; exclusive bounds
-  are normalized to the inclusive key by the derivation).
+- `min`/`max` are always numeric or null, and `min_exclusive`/`max_exclusive`
+  say whether the bound **excludes** its own value (a Pydantic `gt=`/`lt=`, as
+  opposed to `ge=`/`le=`). When either flag is true, do not offer the bound
+  itself as a selectable value — the server rejects it with a `422`.
 - `languages: null` means "the engine accepts free-form language input" —
   do not treat it as "no languages supported".
 - `item_type`/`min_items`/`max_items` are only meaningful for `"array"`

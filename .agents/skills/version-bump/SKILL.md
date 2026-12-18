@@ -86,12 +86,20 @@ made of):
 - a new engine (the entire point of tts-serve),
 - a new optional request parameter,
 - a new optional field in the capabilities document,
-- a new enum value.
+- a new enum value,
+- a **bound tightening that only rejects values the engine already could not
+  serve** — the request failed before and now fails earlier, with a 422 naming
+  the field instead of a 500 from inside the sampler. The v1.7 `temperature`
+  change (issue #95, `ge=0.0` → `gt=0.0` on six engines) is the precedent: no
+  previously-satisfiable request changes outcome, so it is not "bounds
+  semantics" breaking. Anything that turns a request that *used to return audio*
+  into a rejection **is** breaking, and bumps.
 
 These are **breaking** (bump `SCHEMA_VERSION` by exactly 1):
 
 - renaming or removing a request field,
-- changing a field's type, bounds semantics, or the `language` contract
+- changing a field's type, bounds semantics (but not a tightening that only
+  rejects what already failed — see above), or the `language` contract
   (the v1→v2 bump *was* the language contract — docs/02),
 - changing the shape/meaning of the core response fields.
 

@@ -44,7 +44,11 @@ Quick stats:
     slightly lower `speed` — the engine's own length formula, solved for the
     speed that yields the padded length — so no engine internals are patched
     and CPU and GPU behave the same. Long sentences only gain a short trailing
-    pause; `0` gives the engine's original behaviour.
+    pause; `0` gives the engine's original behaviour. The solve is floored at
+    the `speed` field's own minimum (0.1): a one-word sentence at the 2 s
+    maximum would otherwise ask the engine for a speed this server's own
+    `/capabilities` declares invalid, so such a request gets as much padding as
+    the floor allows and a log line saying so.
 
 ## Nothing to speak
 
@@ -307,3 +311,18 @@ The CPU path is ONNX-based and takes a thread count:
 export LUX_TTS_THREADS=8
 python impl/server_luxTTS.py
 ```
+
+### Encoded-reference cache size
+
+`encode_prompt()` (Whisper + feature extraction) is memoized per clip, and this
+is how many encodings are kept — least recently used evicted first:
+
+```
+export LUX_TTS_PROMPT_CACHE_SIZE=16
+python impl/server_luxTTS.py
+```
+
+A whole number ≥ 0; `0` disables the cache, so every request re-encodes its
+reference clip (useful when measuring the ASR cost itself). The default is `8`.
+Entries hold device tensors and are released at shutdown. A negative value stops
+the server at startup with a message naming `LUX_TTS_PROMPT_CACHE_SIZE`.
