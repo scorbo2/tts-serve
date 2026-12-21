@@ -49,6 +49,11 @@ Quick stats:
     maximum would otherwise ask the engine for a speed this server's own
     `/capabilities` declares invalid, so such a request gets as much padding as
     the floor allows and a log line saying so.
+  - a sentence ending in `!` is read much higher and louder, close to
+    shouting ("Ah, Mrs. Hudson!" came out more than an octave above the
+    speaker's normal pitch). `calm_exclamations: true` sends `!` to the engine
+    as `.` (`?!` as `?`) so chat-model exclamations are spoken in a normal
+    voice. Off by default.
 
 ## Nothing to speak
 

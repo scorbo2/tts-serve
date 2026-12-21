@@ -67,6 +67,13 @@ padding cannot be delivered at any legal speed gets as much of it as that
 floor allows — and a log line saying so — rather than a speed the server's own
 capabilities document declares invalid.
 
+`calm_exclamations` (off by default) works around the model's reading of
+"!": an exclamation mark makes it deliver the whole sentence much higher and
+louder, close to shouting ("Ah, Mrs. Hudson!" came out more than an octave
+above the speaker's normal pitch).  When set, the server turns "!" into "."
+("?!" into "?") in the text sent to the engine, so exclamations from chat
+models are spoken in a normal voice.
+
 Model weights are downloaded from HuggingFace (YatharthS/LuxTTS) on first
 start.  Set HF_TOKEN in the environment if your checkpoint needs it.
 
@@ -135,6 +142,7 @@ import hashlib
 import io
 import os
 import random
+import re
 import threading
 import time
 from collections import OrderedDict
@@ -401,6 +409,15 @@ class SynthesisRequest(BaseModel):
             "the speed actually sent to the engine: past that a one-word "
             "sentence would need a speed below this field's own floor, and the "
             "server delivers as much padding as that floor allows instead."
+        ),
+    )
+    calm_exclamations: bool = Field(
+        False,
+        description=(
+            "Speak exclamations in a normal voice.  The model reads a "
+            "sentence ending in '!' much higher and louder, close to "
+            "shouting; when true, '!' is sent to the engine as '.' "
+            "('?!' as '?')."
         ),
     )
 
@@ -777,7 +794,11 @@ def synthesize(req: SynthesisRequest) -> SynthesisResponse:
             # through a shared, stateful inflect engine.  First in the lock,
             # before the cache lookup: an unspeakable text rejects without
             # staging or encoding anything.
-            text_tokens = _check_text_is_speakable(fid, runtime, req.text)
+            # Rewrite once, before the pre-flight: the token count that
+            # tail_padding sizes from must be taken on the text the engine
+            # actually gets.
+            text = calm_exclamations(req.text) if req.calm_exclamations else req.text
+            text_tokens = _check_text_is_speakable(fid, runtime, text)
             encoded_prompt = _prompt_cache.get(cache_key)
             if encoded_prompt is None:
                 prompt_audio_path = write_temp_audio(raw_audio, _TEMP_AUDIO_DIR)
@@ -823,7 +844,7 @@ def synthesize(req: SynthesisRequest) -> SynthesisResponse:
             # The engine's `language` value is not forwarded: it has no
             # language parameter (docs/02 no-support case).
             wav = runtime.model.generate_speech(
-                req.text,
+                text,
                 encoded_prompt,
                 num_steps=req.num_steps,
                 guidance_scale=req.guidance_scale,
@@ -879,6 +900,20 @@ def synthesize(req: SynthesisRequest) -> SynthesisResponse:
 # ---------------------------------------------------------------------------
 
 _TEMP_AUDIO_DIR = temp_audio_dir("lux_tts_rest_api")
+
+# A run of exclamation/question marks with at least one "!" ("!", "!!", "?!",
+# "!?"), ASCII or full-width (the engine maps "！" to "!" itself).
+_EXCLAMATION_RE = re.compile(r"[!?！？]*[!！][!?！？]*")
+
+
+def calm_exclamations(text: str) -> str:
+    """Turn exclamation marks into a full stop ("?!" into "?") so the engine
+    reads the sentence in a normal speaking voice."""
+
+    def replace(match: re.Match) -> str:
+        return "?" if re.search(r"[?？]", match.group()) else "."
+
+    return _EXCLAMATION_RE.sub(replace, text)
 
 
 def seed_everything(seed: int) -> None:
