@@ -1057,3 +1057,116 @@ def test_synthesize_tail_padding_fails_open_on_an_unexpected_encode_shape(
     # become the new failure mode.
     assert response.status_code == 200
     assert fake_engine.generate_kwargs["speed"] == 0.9
+
+
+# ---------------------------------------------------------------------------
+# POST /synthesize — retrying short clips that end abruptly.  tail_padding
+# mostly lands before the speech, so the server also checks how a short clip
+# ends and tries other seeds.
+# ---------------------------------------------------------------------------
+
+
+def _clip(seconds, *, end_level):
+    """A constant-level clip whose last 50 ms are at ``end_level``."""
+    n, tail = int(srv.SAMPLE_RATE * seconds), int(srv.SAMPLE_RATE * 0.05)
+    return [0.5] * (n - tail) + [end_level] * tail
+
+
+CLEAN = _clip(0.6, end_level=0.001)
+CUT = _clip(0.6, end_level=0.5)
+CUT_LESS = _clip(0.6, end_level=0.1)
+
+
+def test_clipped_end_level_tells_cut_off_from_finished_clips():
+    rate = srv.SAMPLE_RATE
+    assert srv._clipped_end_level(CUT, rate) == pytest.approx(0.0)
+    assert srv._clipped_end_level(CUT_LESS, rate) == pytest.approx(-13.98, abs=0.01)
+    assert srv._clipped_end_level(CLEAN, rate) is None
+    # Too long to judge, too short to judge, silent.
+    assert srv._clipped_end_level(_clip(1.6, end_level=0.5), rate) is None
+    assert srv._clipped_end_level([0.5] * 100, rate) is None
+    assert srv._clipped_end_level([0.0] * rate, rate) is None
+
+
+@pytest.fixture
+def scripted_clips(fake_engine, monkeypatch):
+    """Make the engine return the given clips in order; records seeds and output."""
+
+    class Script:
+        def __init__(self):
+            self.clips, self.seeds, self.returned = [], [], None
+
+    script = Script()
+
+    class Wav(_FakeWav):
+        def __init__(self, clip):
+            self.clip = clip
+
+        def numpy(self):
+            return self
+
+        def reshape(self, shape):
+            return self.clip
+
+    def generate(text, encode_dict, **kwargs):
+        fake_engine.generate_calls += 1
+        return Wav(script.clips[fake_engine.generate_calls - 1])
+
+    def encode_wav(arr, sr):
+        script.returned = arr
+        return b"RIFFfake"
+
+    monkeypatch.setattr(fake_engine, "generate_speech", generate)
+    monkeypatch.setattr(srv, "seed_everything", script.seeds.append)
+    monkeypatch.setattr(srv, "numpy_to_wav_bytes", encode_wav)
+    return script
+
+
+def test_cut_off_short_clip_is_retried_with_another_seed(client, scripted_clips):
+    scripted_clips.clips = [CUT, CLEAN]
+    response = _post(client, _valid_payload())
+    assert response.status_code == 200
+    assert scripted_clips.returned is CLEAN
+    # Two different seeds, and the response names the one that was used.
+    assert len(set(scripted_clips.seeds)) == 2
+    assert response.json()["seed"] == scripted_clips.seeds[1]
+
+
+def test_clean_clip_is_not_retried(client, scripted_clips):
+    scripted_clips.clips = [CLEAN]
+    assert _post(client, _valid_payload()).status_code == 200
+    assert len(scripted_clips.seeds) == 1
+
+
+def test_quietest_ending_wins_when_every_attempt_is_cut_off(client, scripted_clips):
+    scripted_clips.clips = [CUT, CUT_LESS, CUT]
+    response = _post(client, _valid_payload())
+    assert scripted_clips.returned is CUT_LESS
+    assert len(set(scripted_clips.seeds)) == 3
+    assert response.json()["seed"] == scripted_clips.seeds[1]
+
+
+@pytest.mark.parametrize("extra", [{"seed": 42}, {"tail_padding": 0.0}])
+def test_explicit_seed_or_zero_padding_is_never_retried(
+    client, scripted_clips, extra
+):
+    scripted_clips.clips = [CUT]
+    response = _post(client, {**_valid_payload(), **extra})
+    assert response.status_code == 200
+    assert response.json()["seed"] == scripted_clips.seeds[0]
+    assert len(scripted_clips.seeds) == 1
+
+
+def test_zero_retries_disables_the_check(client, scripted_clips, monkeypatch):
+    monkeypatch.setattr(srv, "CLIPPED_RETRIES", 0)
+    scripted_clips.clips = [CUT]
+    assert _post(client, _valid_payload()).status_code == 200
+    assert scripted_clips.returned is CUT
+
+
+@pytest.mark.parametrize("value", [-1, srv.SEED_MAX])
+def test_out_of_range_clipped_retries_is_rejected_at_startup(monkeypatch, value):
+    assert srv.CLIPPED_RETRIES == 2
+    monkeypatch.setattr(srv, "CLIPPED_RETRIES", value)
+    with pytest.raises(ValueError, match="LUX_TTS_CLIPPED_RETRIES"):
+        srv._validate_config()

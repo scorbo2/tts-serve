@@ -67,6 +67,14 @@ padding cannot be delivered at any legal speed gets as much of it as that
 floor allows — and a log line saying so — rather than a speed the server's own
 capabilities document declares invalid.
 
+The padding alone does not save every short sentence: the engine tends to put
+the extra time *before* the speech, so many of the one- and two-word
+clips still stop at full volume.  Whether one does depends on the initial noise,
+so a short clip that ends abruptly is generated again with another seed (see
+LUX_TTS_CLIPPED_RETRIES); the response's `seed` is the one that made the
+returned audio.  A request that names a `seed`, or sets `tail_padding` to 0, is
+never retried.
+
 Model weights are downloaded from HuggingFace (YatharthS/LuxTTS) on first
 start.  Set HF_TOKEN in the environment if your checkpoint needs it.
 
@@ -104,6 +112,10 @@ Configuration (environment variables):
                          (least recently used evicted first).  0 disables
                          caching, so every request re-encodes its reference.
                          Default: 8
+    LUX_TTS_CLIPPED_RETRIES
+                         How many more times to generate a short clip that ends
+                         abruptly, each with a new random seed.  0 disables.
+                         Default: 2
     LUX_TTS_HOST         Bind host for `python server_luxTTS.py`.
                          Default: 0.0.0.0
     LUX_TTS_PORT         Bind port for `python server_luxTTS.py`.
@@ -133,6 +145,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import io
+import math
 import os
 import random
 import threading
@@ -184,6 +197,8 @@ THREADS = parse_int_setting("LUX_TTS_THREADS", default="4")
 # Encoded reference prompts kept in memory (issue #62).  The range opinion
 # (>= 0; 0 disables) lives here, beside the knob (D11), not in the parser.
 PROMPT_CACHE_SIZE = parse_int_setting("LUX_TTS_PROMPT_CACHE_SIZE", default="8")
+# Extra generations for a short clip that ends abruptly (>= 0; 0 disables).
+CLIPPED_RETRIES = parse_int_setting("LUX_TTS_CLIPPED_RETRIES", default="2")
 
 # What this engine can serve; grammar rules are shared (docs/01 D8) and this
 # replaces the old membership tuple.
@@ -217,6 +232,10 @@ DEVICE_SPEC = parse_device(
 DEVICE = DEVICE_SPEC.requested
 
 
+SEED_MIN = 1
+SEED_MAX = 1000
+
+
 def _validate_config() -> None:
     """Fail fast on bad configuration instead of partway through a model download."""
     if THREADS < 1:
@@ -227,6 +246,12 @@ def _validate_config() -> None:
         raise ValueError(
             f"LUX_TTS_PROMPT_CACHE_SIZE must be 0 or more, got {PROMPT_CACHE_SIZE}"
         )
+    # The upper bound is the number of other seeds there are to try.
+    if not 0 <= CLIPPED_RETRIES < SEED_MAX:
+        raise ValueError(
+            f"LUX_TTS_CLIPPED_RETRIES must be between 0 and {SEED_MAX - 1}, "
+            f"got {CLIPPED_RETRIES}"
+        )
 
 
 _validate_config()
@@ -236,9 +261,6 @@ _validate_config()
 # provides the low end, never the rate.  Confirmed against the engine's
 # own output, not assumed.
 SAMPLE_RATE = 48000
-
-SEED_MIN = 1
-SEED_MAX = 1000
 
 # The engine README's explicit lower bound for usable voice cloning.
 MIN_PROMPT_DURATION_S = 3.0
@@ -260,6 +282,15 @@ DEFAULT_FRAME_SHIFT_S = 256 / 24000
 # so without it a one-word sentence at a large tail_padding would forward a
 # speed this server's own API declares invalid.
 SPEED_MIN = 0.1
+
+# When a clip counts as cut off: some 10 ms frame in its last 30 ms is within
+# 25 dB of its loudest frame.  Speech that finished has decayed further by then.
+# Only clips up to CLIPPED_MAX_DURATION_S are judged: longer sentences are
+# rarely cut, and retrying them would cost more than it saves.
+CLIPPED_FRAME_S = 0.01
+CLIPPED_TAIL_FRAMES = 3
+CLIPPED_END_LEVEL_DB = -25.0
+CLIPPED_MAX_DURATION_S = 1.5
 
 # Sanity valve for the request payload: the fleet's MAX_AUDIO_B64_CHARS (10M
 # base64 chars) decodes to ~7.5 MB, which is ~78 s of 48 kHz 16-bit mono (96
@@ -801,11 +832,6 @@ def synthesize(req: SynthesisRequest) -> SynthesisResponse:
                     "[{}] Reference taken from the prompt cache (not re-encoded)",
                     fid,
                 )
-            # Seed after the encode-or-hit, right before generation: the seed
-            # then governs only the solver's noise, so a cache hit and a miss
-            # give the same audio for the same seed — any RNG use inside
-            # encoding would otherwise make them diverge.
-            seed_everything(seed)
             # Same failure class, one step later: if Whisper found no "en"/"zh"
             # speech in the clip's transcribable window, the prompt token count
             # is 0 and the duration prediction divides by it.
@@ -820,23 +846,36 @@ def synthesize(req: SynthesisRequest) -> SynthesisResponse:
             speed = _speed_with_tail_padding(
                 fid, runtime, req, encoded_prompt, text_tokens
             )
-            # The engine's `language` value is not forwarded: it has no
-            # language parameter (docs/02 no-support case).
-            wav = runtime.model.generate_speech(
-                req.text,
-                encoded_prompt,
-                num_steps=req.num_steps,
-                guidance_scale=req.guidance_scale,
-                t_shift=req.t_shift,
-                speed=speed,
-                return_smooth=req.return_smooth,
-            )
+            sample_rate = runtime.sample_rate
+
+            def generate(attempt_seed: int):
+                # Seed after the encode-or-hit, right before generation: the
+                # seed then governs only the solver's noise, so a cache hit and
+                # a miss give the same audio for the same seed — any RNG use
+                # inside encoding would otherwise make them diverge.
+                seed_everything(attempt_seed)
+                # The engine's `language` value is not forwarded: it has no
+                # language parameter (docs/02 no-support case).
+                wav = runtime.model.generate_speech(
+                    req.text,
+                    encoded_prompt,
+                    num_steps=req.num_steps,
+                    guidance_scale=req.guidance_scale,
+                    t_shift=req.t_shift,
+                    speed=speed,
+                    return_smooth=req.return_smooth,
+                )
+                # A (1, N) float tensor in [-1, 1] on CPU.
+                return wav.detach().cpu().numpy().reshape(-1)
+
+            if CLIPPED_RETRIES and req.seed is None and req.tail_padding > 0:
+                audio_array, seed = _generate_unclipped(
+                    fid, generate, seed, sample_rate
+                )
+            else:
+                audio_array = generate(seed)
 
         time_used = time.perf_counter() - t0
-
-        # generate_speech() returns a (1, N) float tensor in [-1, 1] on CPU.
-        audio_array = wav.detach().cpu().numpy().reshape(-1)
-        sample_rate = runtime.sample_rate
 
         rtf = compute_rtf(time_used, len(audio_array), sample_rate)
 
@@ -983,6 +1022,58 @@ def _speed_with_tail_padding(
         )
         return SPEED_MIN
     return solved
+
+
+def _clipped_end_level(samples, sample_rate: int) -> float | None:
+    """How loud a cut-off short clip ends, in dB relative to its loudest frame.
+
+    ``None`` means "not cut off": the clip decays before its end, is longer than
+    ``CLIPPED_MAX_DURATION_S``, or is too short or silent to tell.
+    """
+    frame = int(sample_rate * CLIPPED_FRAME_S)
+    n = len(samples)
+    if n < frame * (CLIPPED_TAIL_FRAMES + 1) or n > sample_rate * CLIPPED_MAX_DURATION_S:
+        return None
+    values = [float(v) for v in samples]
+    # Framed from the end, so the last samples are always covered.
+    powers = [
+        sum(v * v for v in values[end - frame : end]) / frame
+        for end in range(n, frame - 1, -frame)
+    ]
+    loudest, tail = max(powers), max(powers[:CLIPPED_TAIL_FRAMES])
+    if loudest <= 0 or tail <= 0:
+        return None
+    level = 10 * math.log10(tail / loudest)
+    return level if level > CLIPPED_END_LEVEL_DB else None
+
+
+def _generate_unclipped(fid: str, generate, seed: int, sample_rate: int):
+    """``generate(seed)``, again with other seeds while the clip is cut off.
+
+    Returns ``(audio, seed)`` of the first attempt that is not cut off or, once
+    ``CLIPPED_RETRIES`` is used up, of the one with the quietest ending.
+    """
+    # Drawn before the first generate(): that reseeds the global RNG, so a draw
+    # after it would be a fixed function of the seed that just failed.
+    others = [s for s in range(SEED_MIN, SEED_MAX + 1) if s != seed]
+    seeds = [seed, *random.sample(others, CLIPPED_RETRIES)]
+    best = None
+    for attempt, attempt_seed in enumerate(seeds, start=1):
+        audio = generate(attempt_seed)
+        level = _clipped_end_level(audio, sample_rate)
+        if level is None:
+            return audio, attempt_seed
+        logger.info(
+            "[{}] Short clip ends abruptly ({:.0f} dB; seed={}, attempt {} of {})",
+            fid,
+            level,
+            attempt_seed,
+            attempt,
+            len(seeds),
+        )
+        if best is None or level < best[0]:
+            best = (level, audio, attempt_seed)
+    return best[1], best[2]
 
 
 def _check_text_is_speakable(
