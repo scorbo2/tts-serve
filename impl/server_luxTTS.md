@@ -49,6 +49,12 @@ Quick stats:
     maximum would otherwise ask the engine for a speed this server's own
     `/capabilities` declares invalid, so such a request gets as much padding as
     the floor allows and a log line saying so.
+  - a clip of up to 1.5 s that still ends abruptly is generated again with a new
+    random seed, up to `LUX_TTS_CLIPPED_RETRIES` (default 2) more times.
+    `tail_padding` alone is not enough because the engine puts most of the
+    extra time *before* the speech. The response's `seed` is the one that made
+    the returned audio. Requests that name a `seed`, or set `tail_padding` to
+    `0`, are never retried.
 
 ## Nothing to speak
 
@@ -326,3 +332,14 @@ A whole number ≥ 0; `0` disables the cache, so every request re-encodes its
 reference clip (useful when measuring the ASR cost itself). The default is `8`.
 Entries hold device tensors and are released at shutdown. A negative value stops
 the server at startup with a message naming `LUX_TTS_PROMPT_CACHE_SIZE`.
+
+### Retries for cut-off short sentences
+
+```
+export LUX_TTS_CLIPPED_RETRIES=4
+python impl/server_luxTTS.py
+```
+
+How many more times a short clip that ends abruptly may be generated. The
+default is `2`; `0` disables the check. Each retry costs one more generation,
+and only clips that end abruptly pay it.

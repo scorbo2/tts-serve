@@ -50,6 +50,7 @@ sixteen servers accept the same spellings and fail the same way:
 | `INDEXTTS_USE_BF16`, `INDEXTTS_USE_QWEN_EMO`, `BREEZEBLUE_FAST_ALL`, `MING3_TTS_TEXT_NORMALIZATION`, `POCKET_TTS_QUANTIZE` | `1`/`0`, `true`/`false`, `yes`/`no`, `on`/`off` — case and padding don't matter | `export POCKET_TTS_QUANTIZE=on` |
 | `LUX_TTS_THREADS` | a whole number (and ≥ 1, which is LuxTTS's own rule) | `export LUX_TTS_THREADS=8` |
 | `LUX_TTS_PROMPT_CACHE_SIZE` | a whole number (and ≥ 0; `0` disables the encoded-prompt cache, LuxTTS's own rule) | `export LUX_TTS_PROMPT_CACHE_SIZE=16` |
+| `LUX_TTS_CLIPPED_RETRIES` | a whole number (0 to 999; `0` disables retrying cut-off short clips, LuxTTS's own rule) | `export LUX_TTS_CLIPPED_RETRIES=4` |
 | `VELVET_VOICE_FLOW_GAIN` | a number (finite and positive, which is VelvetVoice's own rule) | `export VELVET_VOICE_FLOW_GAIN=0.9` |
 
 ```
